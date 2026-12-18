@@ -47,16 +47,57 @@ jobs:
         run: pnpm check:connection-types
 
       - name: Check frontend formatting (oxfmt)
-        run: pnpm exec oxfmt --check "apps/desktop/src/**/*.{ts,vue}"
+        run: |
+          pnpm exec oxfmt "apps/desktop/src/**/*.{ts,vue}"
+          if ! git diff --quiet; then
+            diff_out="$(git diff --unified=2)"
+            msg="${diff_out:0:3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=oxfmt-diff::${msg}"
+            echo "$diff_out"
+            exit 1
+          fi
 
       - name: Lint frontend (oxlint)
-        run: pnpm lint
+        run: |
+          if ! out="$(pnpm lint 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=oxlint::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Type-check frontend (vue-tsc)
-        run: pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
+        run: |
+          if ! out="$(pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=vue-tsc::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Build frontend static bundle
-        run: pnpm build
+        run: |
+          if ! out="$(pnpm build 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=vite-build::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Upload frontend dist artifact
         uses: actions/upload-artifact@v7
@@ -84,20 +125,30 @@ jobs:
       - name: Verify core architecture & Dockerfile manifest contract
         run: node --test scripts/core-architecture.test.mjs
 
-      - name: Install system dependencies
-        run: sudo python3 .github/scripts/ci-install-system-deps.py
-
-      - name: Install mold linker
-        timeout-minutes: 8
-        run: bash .github/scripts/ci-install-mold.sh
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt
 
       - name: Check Rust formatting (cargo fmt)
-        run: cargo fmt --check
+        run: |
+          cargo fmt
+          if ! git diff --quiet; then
+            diff_out="$(git diff --unified=2)"
+            msg="${diff_out:0:3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=rustfmt-diff::${msg}"
+            echo "$diff_out"
+            exit 1
+          fi
+
+      - name: Install native libraries for dbx-core and dbx-web
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev libfontconfig1-dev libfreetype-dev libsecret-1-dev libssl-dev mold pkg-config
 
       - name: Rust dependency cache
         uses: swatinem/rust-cache@v2
@@ -109,17 +160,43 @@ jobs:
           cache-on-failure: false
 
       - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
-        run: "mold -run cargo test --locked -p dbx-core --lib team::"
+        run: |
+          if ! out="$(mold -run cargo test --locked -p dbx-core --lib team:: 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=dbx-core-tests::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Run dbx-web team auth, route gate & role boundary integration tests
-        run: "mold -run cargo test --locked -p dbx-web --bin dbx-web team::"
+        run: |
+          if ! out="$(mold -run cargo test --locked -p dbx-web --bin dbx-web team:: 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=dbx-web-tests::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Compile dbx-web release binary
-        run: >-
-          mold -run cargo build --locked --release
-          --config 'profile.release.lto="thin"'
-          --config 'profile.release.codegen-units=16'
-          -p dbx-web
+        run: |
+          if ! out="$(mold -run cargo build --locked --release --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=16' -p dbx-web 2>&1)"; then
+            msg="${out: -3500}"
+            msg="${msg//'%'/'%25'}"
+            msg="${msg//$'\r'/''}"
+            msg="${msg//$'\n'/'%0A'}"
+            echo "::error title=dbx-web-build::${msg}"
+            echo "$out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Upload dbx-web binary artifact
         uses: actions/upload-artifact@v7
