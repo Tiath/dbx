@@ -83,7 +83,7 @@ pub async fn redis_start_value_scan_core(state: Arc<AppState>, request: RedisVal
     state.redis_value_scan_jobs.0.lock().await.insert(scan_id.clone(), job.clone());
 
     let task_id = scan_id.clone();
-    tokio::spawn(with_credential_owner(owner, async move {
+    tokio::spawn(crate::team::inherit_current_principal(with_credential_owner(owner, async move {
         let report = |checked_delta, matched_delta| {
             updates.send_modify(|update| {
                 if let RedisValueScanUpdate::Running { checked, matched } = update {
@@ -110,7 +110,7 @@ pub async fn redis_start_value_scan_core(state: Arc<AppState>, request: RedisVal
         drop(job);
         let _ = tokio::time::timeout(IDLE_TIMEOUT, updates.closed()).await;
         state.redis_value_scan_jobs.0.lock().await.remove(&task_id);
-    }));
+    })));
     scan_id
 }
 

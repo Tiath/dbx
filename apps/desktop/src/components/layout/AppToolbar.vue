@@ -35,7 +35,9 @@ import {
   PanelsTopLeft,
   Pencil,
   ChevronsLeft,
+  Shield,
 } from "@lucide/vue";
+import type { TeamRole } from "@/lib/startup/startupAuthentication";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -100,11 +102,16 @@ const props = defineProps<{
   hasSqlFileConnections: boolean;
   immediateSyncing: boolean;
   showLogout?: boolean;
+  canManageConnections?: boolean;
+  teamMode?: boolean;
+  teamUserLabel?: string;
+  teamUserRole?: TeamRole;
 }>();
 
 const emit = defineEmits<{
   "expand-sidebar": [];
   "new-connection": [];
+  "open-team-management": [];
   "new-query": [];
   "open-sql-editor-file": [];
   "set-theme-mode": [mode: AppThemeMode];
@@ -724,6 +731,13 @@ watch(measuredTrafficLightInset, resetRightToolbarMeasurement);
 watch(collapsibleRightItemDefs, resetToolbarMeasurement, { flush: "post" });
 watch(toolbarItems, resetToolbarMeasurement, { deep: true, flush: "post" });
 watch(() => [workspaceWindowMenuVisible.value, workspaceWindowCaption.value, props.hasUpdateAvailable, props.showLogout, showAlwaysOnTopButton.value, isAlwaysOnTop.value, props.canNewQuery, props.hasClosedTabs, props.agentDriverUpdateCount], resetToolbarMeasurement, { flush: "post" });
+watch(() => [props.canManageConnections, props.teamMode, props.teamUserLabel], resetToolbarMeasurement, { flush: "post" });
+
+function teamRoleBadgeClass(role?: TeamRole): string {
+  if (role === "admin") return "bg-primary/15 text-primary";
+  if (role === "auditor") return "bg-amber-500/15 text-amber-600 dark:text-amber-400";
+  return "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400";
+}
 watch(
   showRightToolbarLabels,
   (show) => {
@@ -892,7 +906,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
     });
   }
 
-  if (toolbarItems.value.newConnection === false) items.push({ value: "new-connection", label: t("toolbar.newConnection"), icon: DatabaseZap, action: () => emit("new-connection"), disabled: false });
+  if (toolbarItems.value.newConnection === false && props.canManageConnections !== false) items.push({ value: "new-connection", label: t("toolbar.newConnection"), icon: DatabaseZap, action: () => emit("new-connection"), disabled: false });
   if (toolbarItems.value.newQuery === false && props.canNewQuery) items.push({ value: "new-query", label: t("toolbar.newQuery"), icon: FilePlus2, action: () => emit("new-query"), disabled: false });
   if (toolbarItems.value.settings === false) items.push({ value: "settings", label: t("settings.title"), icon: Settings, action: () => emit("open-settings"), disabled: false });
   if (toolbarItems.value.logout === false && props.showLogout) items.push({ value: "logout", label: t("auth.logout"), icon: LogOut, action: () => emit("logout"), disabled: false });
@@ -1005,7 +1019,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
       <TooltipContent>{{ sidebarExpandTooltip }}</TooltipContent>
     </Tooltip>
     <template v-for="{ key: toolbarKey, menuAction } in primaryToolbarEntries" :key="toolbarKey">
-      <Button data-toolbar-item="newConnection" v-if="toolbarKey === 'newConnection' && toolbarItems.newConnection !== false" variant="ghost" size="sm" :class="toolbarTextButtonClass" @click="emit('new-connection')">
+      <Button data-toolbar-item="newConnection" v-if="toolbarKey === 'newConnection' && toolbarItems.newConnection !== false && canManageConnections !== false" variant="ghost" size="sm" :class="toolbarTextButtonClass" @click="emit('new-connection')">
         <span class="inline-flex items-center gap-1">
           <DatabaseZap class="h-3.5 w-3.5" />
           <span :ref="setNewConnectionLabelEl" :class="toolbarTextLabelClass">{{ t("toolbar.newConnection") }}</span>
@@ -1355,6 +1369,12 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
         <TooltipContent>{{ t("auth.logout") }}</TooltipContent>
       </Tooltip></template
     >
+
+    <Button v-if="teamMode" data-toolbar-item="teamManagement" variant="ghost" size="sm" class="h-7 shrink-0 px-2 text-xs gap-1.5" @click="emit('open-team-management')">
+      <Shield class="h-3.5 w-3.5 text-primary shrink-0" />
+      <span class="max-w-[120px] truncate font-medium">{{ teamUserLabel || "Team" }}</span>
+      <span v-if="teamUserRole" class="rounded px-1.5 py-0.5 text-[10px] uppercase font-semibold" :class="teamRoleBadgeClass(teamUserRole)">{{ teamUserRole }}</span>
+    </Button>
 
     <WindowControls v-if="showControls" :is-maximized="isMaximized" @minimize="minimize" @toggle-maximize="toggleMaximize" @close="close" />
     <RecentClosedTabsDialog v-if="showRecentClosedTabs" v-model:open="showRecentClosedTabs" />

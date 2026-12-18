@@ -304,7 +304,21 @@ pub(crate) fn restore_tunnel_from_profiles(
 impl WebState {
     pub fn connection_response(&self, config: ConnectionConfig) -> ConnectionResponse {
         let jdbc_dialect = jdbc_dialect_hint(&config);
-        let response_config = if self.password_viewer_enabled { config } else { redact(&config) };
+        let response_config = if self.effective_password_viewer_enabled() {
+            config
+        } else {
+            let mut redacted = redact(&config);
+            if self.is_team_mode() {
+                // Non-admin team members must never inspect raw internal host IPs, DB usernames,
+                // connection strings, or SSH tunnel topology in browser responses.
+                redacted.host = String::new();
+                redacted.username = String::new();
+                redacted.connection_string = None;
+                redacted.url_params = None;
+                redacted.transport_layers.clear();
+            }
+            redacted
+        };
         ConnectionResponse::with_jdbc_dialect(response_config, jdbc_dialect)
     }
 

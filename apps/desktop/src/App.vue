@@ -6,7 +6,7 @@ import { allowsNativeContextMenu } from "@/lib/app/nativeContextMenu";
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent, provide } from "vue";
 import { MCP_CALL_HISTORY_OPEN_EVENT, type McpCallHistoryRequest } from "@/lib/mcp/mcpCallHistory";
 import "vue-virtual-scroller/dist/vue-virtual-scroller.css";
-import { checkStartupAuthentication, logoutWeb, type StartupAuthentication } from "@/lib/startup/startupAuthentication";
+import { checkStartupAuthentication, logoutWeb, type AuthenticatedTeamUser, type StartupAuthentication } from "@/lib/startup/startupAuthentication";
 import { markStartupPhase } from "@/lib/startup/startupTiming";
 import { clearStartupPreloadRetry } from "@/lib/startup/startupPreloadRecovery";
 import { useI18n } from "vue-i18n";
@@ -293,6 +293,7 @@ const CloseActionPromptDialog = defineAsyncComponent(() => import("@/components/
 const AiRunsClosePromptDialog = defineAsyncComponent(() => import("@/components/layout/AiRunsClosePromptDialog.vue"));
 const BackgroundTasksClosePromptDialog = defineAsyncComponent(() => import("@/components/layout/BackgroundTasksClosePromptDialog.vue"));
 const LoginPage = defineAsyncComponent(() => import("@/components/auth/LoginPage.vue"));
+const TeamManagementDialog = defineAsyncComponent(() => import("@/components/team/TeamManagementDialog.vue"));
 const QuickOpenDialog = defineAsyncComponent(() => import("@/components/quick-open/QuickOpenDialog.vue"));
 const TabSwitcherDialog = defineAsyncComponent(() => import("@/components/tabs/TabSwitcherDialog.vue"));
 const QueryEditorDdlViewDialog = defineAsyncComponent(() => import("@/components/objects/DdlViewDialog.vue"));
@@ -508,6 +509,10 @@ let updateCheckTimer: ReturnType<typeof setInterval> | undefined;
 const needsAuth = ref(!isDesktop && (startupProps.startupAuthentication?.required ?? true));
 const authenticated = ref(isDesktop || (startupProps.startupAuthentication?.authenticated ?? false));
 const setupRequired = ref(!isDesktop && (startupProps.startupAuthentication?.setup_required ?? false));
+const teamMode = ref(!isDesktop && (startupProps.startupAuthentication?.team_mode ?? false));
+const teamUser = ref<AuthenticatedTeamUser | undefined>(startupProps.startupAuthentication?.user);
+const showTeamManagementDialog = ref(false);
+const canManageConnections = computed(() => !teamMode.value || teamUser.value?.role === "admin");
 const { isMaximized: windowMaximized, isFullscreen: windowFullscreen } = useWindowControls();
 // The Rust side injects this flag into the main window only when a compositing manager is
 // running (see create_linux_main_window); detached-tab and plugin windows never get it.
@@ -5718,11 +5723,38 @@ async function handleKeydown(e: KeyboardEvent) {
   }
 }
 
+async function refreshTeamAuthStatus() {
+  if (isDesktop) return;
+  try {
+    const data = await checkStartupAuthentication();
+    teamMode.value = data.team_mode === true;
+    teamUser.value = data.user;
+    if (teamMode.value && (data.user?.mustChangePassword || data.user?.role === "auditor")) {
+      showTeamManagementDialog.value = true;
+    }
+  } catch {
+    /* ignore transient check failure */
+  }
+}
+
+function handleNewConnectionRequest() {
+  if (!canManageConnections.value) {
+    toast(appLocale.value.toLowerCase().startsWith("zh") ? "仅团队管理员可创建或修改数据库连接" : "Only team administrators can configure connections", 3200);
+    return;
+  }
+  showConnectionDialog.value = true;
+}
+
+function handleTeamGrantsChanged() {
+  void connectionStore.loadConnections().catch(() => {});
+}
+
 function onLoginSuccess() {
   authenticated.value = true;
   setupRequired.value = false;
   needsAuth.value = true;
   window.history.replaceState(null, "", webPath("/"));
+  void refreshTeamAuthStatus();
   void initApp();
 }
 
@@ -6026,9 +6058,14 @@ onMounted(async () => {
         needsAuth.value = data.required;
         authenticated.value = data.authenticated;
         setupRequired.value = data.setup_required;
+        teamMode.value = data.team_mode === true;
+        teamUser.value = data.user;
       } catch {
         /* server unreachable */
       }
+    }
+    if (teamMode.value && authenticated.value && (teamUser.value?.mustChangePassword || teamUser.value?.role === "auditor")) {
+      showTeamManagementDialog.value = true;
     }
     if (needsAuth.value && !authenticated.value) {
       history.replaceState(null, "", webPath("/login"));
@@ -6121,7 +6158,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <LoginPage v-if="setupRequired || (needsAuth && !authenticated)" :setup-mode="setupRequired" @authenticated="onLoginSuccess" />
+  <LoginPage v-if="setupRequired || (needsAuth && !authenticated)" :setup-mode="setupRequired" :team-mode="teamMode" @authenticated="onLoginSuccess" />
   <div v-show="!setupRequired && (!needsAuth || authenticated)" class="dbx-app-root absolute isolate inset-0 h-screen w-screen overflow-hidden">
     <div v-if="appBackgroundActive && appBackgroundObjectUrl" data-app-background class="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
       <div class="h-full w-full" :style="appBackgroundImageStyle"></div>
@@ -6173,7 +6210,12 @@ onUnmounted(() => {
           :has-sql-file-connections="hasSqlFileConnections"
           :immediate-syncing="immediateSyncing"
           :show-logout="!isDesktop && needsAuth"
-          @new-connection="showConnectionDialog = true"
+          :can-manage-connections="canManageConnections"
+          :team-mode="teamMode"
+          :team-user-label="teamUser?.displayName || teamUser?.username"
+          :team-user-role="teamUser?.role"
+          @new-connection="handleNewConnectionRequest"
+          @open-team-management="showTeamManagementDialog = true"
           @expand-sidebar="setSidebarOpen(true)"
           @new-query="newQuery({ preferredSource: lastFocusedSidebarSurface ? 'sidebar' : undefined })"
           @set-theme-mode="setThemeMode"
@@ -6513,9 +6555,10 @@ onUnmounted(() => {
                         :welcome-page-mode="welcomePageMode"
                         :app-version="appVersion"
                         :can-new-query="canCreateNewQuery"
+                        :can-manage-connections="canManageConnections"
                         @open-connection-query="openConnectionQuery"
                         @open-saved-sql="openSavedSqlFromWelcome"
-                        @new-connection="showConnectionDialog = true"
+                        @new-connection="handleNewConnectionRequest"
                         @new-query="newQuery"
                         @show-history="openRightSidebarPanel('history')"
                         @import-config="dialogs.onImportClick"
@@ -6768,6 +6811,7 @@ onUnmounted(() => {
         <QuickOpenDialog :open="showQuickOpen" :initial-content-mode="quickOpenForceContent" @update:open="showQuickOpen = $event" @select="handleQuickOpenSelect" />
         <OracleTypeManagementDialog v-if="oracleTypeManagementRequest" />
         <RecentClosedTabsDialog v-if="showRecentTables" v-model:open="showRecentTables" tables-only />
+        <TeamManagementDialog v-if="teamMode && showTeamManagementDialog" v-model:open="showTeamManagementDialog" :current-user="teamUser" @grants-changed="handleTeamGrantsChanged" @password-changed="refreshTeamAuthStatus" />
         <TabSwitcherDialog
           :open="showTabSwitcher"
           :tabs="tabSwitcherTabs"

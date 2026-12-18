@@ -7,6 +7,7 @@ mod routes;
 mod sse;
 mod ssh_prompt;
 mod state;
+mod team;
 mod web_mcp;
 
 use std::collections::{HashMap, HashSet};
@@ -603,10 +604,24 @@ async fn serve() -> Result<(), String> {
 
     app_state.set_honor_fixed_ssh_local_ports(true);
 
-    // Password hash: env var takes priority, then database
-    let password_disabled = std::env::var("DBX_DISABLE_PASSWORD")
-        .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
+    let team_mode = team::team_mode_from_env();
+    if team_mode {
+        let team_runtime = team::initialize_team_runtime(&data_dir)
+            .await
+            .map_err(|e| format!("Failed to initialize team mode: {e}"))?;
+        app_state.set_team_runtime(team_runtime);
+        log::info!("Team multi-user management and unified execution audit gateway enabled");
+    }
+
+    // Password hash: env var takes priority, then database.
+    // Team mode strictly forbids passwordless bypass.
+    let password_disabled = if team_mode {
+        false
+    } else {
+        std::env::var("DBX_DISABLE_PASSWORD")
+            .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    };
     let password_viewer_enabled =
         password_viewer_enabled_from_env(std::env::var("DBX_DISABLE_PASSWORD_VIEWER").ok().as_deref());
 
@@ -636,7 +651,7 @@ async fn serve() -> Result<(), String> {
     let demo_mode = demo::demo_mode_from_env();
 
     let migration_ready = storage_migration_ready(&app_state).await;
-    let web_mcp = Arc::new(if migration_ready {
+    let web_mcp = Arc::new(if migration_ready && !team_mode {
         WebMcpRuntime::load(&app_state.storage, !password_disabled && password_hash.is_some())
             .await
             .map_err(web_mcp_startup_error)?
@@ -1650,7 +1665,7 @@ async fn serve() -> Result<(), String> {
     let api =
         api.route("/query/build-duckdb-attach-database-sql", post(routes::query::build_duckdb_attach_database_sql));
 
-    let api = add_mq_routes(api)
+    let api = team::add_team_routes(add_mq_routes(api))
         .layer(middleware::from_fn_with_state(web_state.clone(), migration_gate))
         .layer(middleware::from_fn_with_state(web_state.clone(), demo::demo_mode_gate))
         .layer(middleware::from_fn_with_state(web_state.clone(), auth::auth_middleware))

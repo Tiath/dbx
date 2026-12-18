@@ -1,0 +1,212 @@
+name: Team Multi-Tenant Build & Audit Gateway Verify
+
+on:
+  pull_request:
+    branches: [ main ]
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "team/**"
+  workflow_dispatch:
+
+concurrency:
+  group: team-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  frontend-verify:
+    name: Frontend Typecheck, Lint & Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      NPM_CONFIG_LOGLEVEL: error
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: pnpm --filter dbx... install --frozen-lockfile
+
+      - name: Check generated connection types
+        run: pnpm check:connection-types
+
+      - name: Check frontend formatting (oxfmt)
+        run: pnpm exec oxfmt --check "apps/desktop/src/**/*.{ts,vue}"
+
+      - name: Lint frontend (oxlint)
+        run: pnpm lint
+
+      - name: Type-check frontend (vue-tsc)
+        run: pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
+
+      - name: Build frontend static bundle
+        run: pnpm build
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: team-frontend-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  rust-verify:
+    name: Rust Core/Web Audit Tests & Binary Compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: -C debuginfo=line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js for architecture contract check
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+
+      - name: Verify core architecture & Dockerfile manifest contract
+        run: node --test scripts/core-architecture.test.mjs
+
+      - name: Install system dependencies
+        run: sudo python3 .github/scripts/ci-install-system-deps.py
+
+      - name: Install mold linker
+        timeout-minutes: 8
+        run: bash .github/scripts/ci-install-mold.sh
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting (cargo fmt)
+        run: cargo fmt --check
+
+      - name: Rust dependency cache
+        uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-team-rust
+          workspaces: "./ -> target"
+          shared-key: team-linux-x86_64
+          cache-workspace-crates: true
+          cache-on-failure: false
+
+      - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
+        run: mold -run cargo test --locked -p dbx-core --lib team::
+
+      - name: Run dbx-web team auth, route gate & role boundary integration tests
+        run: mold -run cargo test --locked -p dbx-web --bin dbx-web team::
+
+      - name: Compile dbx-web release binary
+        run: >-
+          mold -run cargo build --locked --release
+          --config 'profile.release.lto="thin"'
+          --config 'profile.release.codegen-units=16'
+          -p dbx-web
+
+      - name: Upload dbx-web binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: team-dbx-web-linux-amd64
+          path: target/release/dbx-web
+          if-no-files-found: error
+          retention-days: 3
+
+  container-verify:
+    name: Single-Instance Container Build & Live Audit Smoke Test
+    needs:
+      - frontend-verify
+      - rust-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate docker-compose.team.yml specification
+        run: docker compose -f deploy/docker-compose.team.yml config >/dev/null
+
+      - name: Download frontend dist
+        uses: actions/download-artifact@v8
+        with:
+          name: team-frontend-dist
+          path: artifacts/dist
+
+      - name: Download dbx-web binary
+        uses: actions/download-artifact@v8
+        with:
+          name: team-dbx-web-linux-amd64
+          path: artifacts
+
+      - name: Build single-instance dbx-team Docker image
+        run: docker build -f deploy/Dockerfile.team -t dbx-team:ci .
+
+      - name: Run live container smoke test (Team IAM + Audit Hash Chain)
+        run: |
+          set -euo pipefail
+          docker run -d --name dbx-team-smoke \
+            -p 127.0.0.1:4224:4224 \
+            -e DBX_TEAM_MODE=1 \
+            -e DBX_ADMIN_USER=admin \
+            -e DBX_ADMIN_PASSWORD='TeamSmokeAdmin123!' \
+            -e DBX_AUDIT_DIR=/app/audit \
+            dbx-team:ci
+
+          trap 'docker logs dbx-team-smoke || true; docker rm -f dbx-team-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4224/api/ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          check_json="$(curl -fsS http://127.0.0.1:4224/api/auth/check)"
+          echo "auth/check => $check_json"
+          echo "$check_json" | grep -q '"team_mode":true'
+          echo "$check_json" | grep -q '"setup_required":false'
+
+          cookie_jar="$(mktemp)"
+          curl -fsS -c "$cookie_jar" \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"TeamSmokeAdmin123!"}' \
+            http://127.0.0.1:4224/api/auth/login >/dev/null
+
+          me_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/team/me)"
+          echo "team/me => $me_json"
+          echo "$me_json" | grep -q '"role":"admin"'
+
+          verify_json="$(curl -fsS -b "$cookie_jar" http://127.0.0.1:4224/api/team/audit/verify)"
+          echo "team/audit/verify => $verify_json"
+          echo "$verify_json" | grep -q '"valid":true'
+
+      - name: Push prebuilt container image to GHCR on push / dispatch
+        if: github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          image_repo="ghcr.io/${owner_lc}/dbx-team"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag dbx-team:ci "${image_repo}:sha-${GITHUB_SHA::12}"
+          docker push "${image_repo}:sha-${GITHUB_SHA::12}"
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            docker tag dbx-team:ci "${image_repo}:latest"
+            docker push "${image_repo}:latest"
+          fi

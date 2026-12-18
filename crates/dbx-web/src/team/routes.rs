@@ -1,0 +1,438 @@
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use dbx_core::team::{
+    current_principal, AuditCategory, AuditChainVerifyResult, AuditDecision, AuditQueryFilter, AuditQueryPage,
+    AuditStatus, ConnectionGrant, CreateTeamUserInput, EffectiveConnectionAccess, SaveConnectionGrantInput,
+    SaveTeamGroupInput, TeamGroup, TeamRole, TeamSessionInfo, TeamUser, UpdateTeamUserInput,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+use crate::state::WebState;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMeResponse {
+    pub team_mode: bool,
+    pub user: Option<TeamMeUser>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMeUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: TeamRole,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminConnectionSummary {
+    pub id: String,
+    pub name: String,
+    pub db_type: String,
+    pub database: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminResetPasswordRequest {
+    pub new_password: String,
+    #[serde(default)]
+    pub must_change_password: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ListGrantsQuery {
+    pub connection_id: Option<String>,
+}
+
+pub async fn get_me(State(state): State<Arc<WebState>>) -> Json<TeamMeResponse> {
+    if !state.is_team_mode() {
+        return Json(TeamMeResponse { team_mode: false, user: None });
+    }
+    let user = current_principal().map(|p| TeamMeUser {
+        id: p.user_id.clone(),
+        username: p.username.clone(),
+        display_name: p.display_name.clone(),
+        role: p.role,
+    });
+    Json(TeamMeResponse { team_mode: true, user })
+}
+
+pub async fn get_my_grants(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<Vec<EffectiveConnectionAccess>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let principal = team.require_principal().map_err(AppError::unauthorized)?;
+    if principal.role == TeamRole::Admin {
+        let connections = state.app.storage.load_connections().await.map_err(AppError::from)?;
+        let all = connections
+            .into_iter()
+            .map(|c| EffectiveConnectionAccess::full_admin(&c.id))
+            .collect();
+        return Ok(Json(all));
+    }
+    let map = team
+        .iam
+        .effective_access_map(&principal.user_id, principal.role)
+        .map_err(AppError::internal)?;
+    Ok(Json(map.into_values().collect()))
+}
+
+pub async fn list_connections_summary(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<Vec<AdminConnectionSummary>>, AppError> {
+    let configs = state.app.storage.load_connections().await.map_err(AppError::from)?;
+    let out = configs
+        .into_iter()
+        .map(|cfg| {
+            let db_type = if cfg.is_starrocks() {
+                "starrocks".to_string()
+            } else if let Ok(serde_json::Value::String(s)) = serde_json::to_value(cfg.db_type) {
+                s
+            } else {
+                "unknown".to_string()
+            };
+            AdminConnectionSummary { id: cfg.id, name: cfg.name, db_type, database: cfg.database }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+pub async fn list_users(State(state): State<Arc<WebState>>) -> Result<Json<Vec<TeamUser>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let users = team.iam.list_users().map_err(AppError::internal)?;
+    Ok(Json(users))
+}
+
+pub async fn create_user(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<CreateTeamUserInput>,
+) -> Result<Json<TeamUser>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let created = team.iam.create_user(input).map_err(AppError::bad_request)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:CREATE_USER",
+            &format!("Created user '{}' with role '{}'", created.username, created.role.as_str()),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(created))
+}
+
+pub async fn update_user(
+    State(state): State<Arc<WebState>>,
+    Path(user_id): Path<String>,
+    Json(input): Json<UpdateTeamUserInput>,
+) -> Result<Json<TeamUser>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let (updated, revoked_sessions) = team.iam.update_user(&user_id, input).map_err(AppError::bad_request)?;
+    for sid in &revoked_sessions {
+        dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, sid);
+        state.app.session_credentials.clear_owner(sid);
+    }
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:UPDATE_USER",
+            &format!(
+                "Updated user '{}' (role={}, enabled={})",
+                updated.username,
+                updated.role.as_str(),
+                updated.enabled
+            ),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(updated))
+}
+
+pub async fn reset_user_password(
+    State(state): State<Arc<WebState>>,
+    Path(user_id): Path<String>,
+    Json(body): Json<AdminResetPasswordRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let revoked = team
+        .iam
+        .admin_reset_password(&user_id, &body.new_password, body.must_change_password)
+        .map_err(AppError::bad_request)?;
+    for sid in &revoked {
+        dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, sid);
+        state.app.session_credentials.clear_owner(sid);
+    }
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:RESET_PASSWORD",
+            &format!("Reset password for user_id='{user_id}'"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "revokedSessions": revoked.len() })))
+}
+
+pub async fn delete_user(
+    State(state): State<Arc<WebState>>,
+    Path(user_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    if actor.user_id == user_id {
+        return Err(AppError::bad_request("Cannot delete your own active account"));
+    }
+    let revoked = team.iam.delete_user(&user_id).map_err(AppError::bad_request)?;
+    for sid in &revoked {
+        dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, sid);
+        state.app.session_credentials.clear_owner(sid);
+    }
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:DELETE_USER",
+            &format!("Deleted user_id='{user_id}'"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn list_groups(State(state): State<Arc<WebState>>) -> Result<Json<Vec<TeamGroup>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    Ok(Json(team.iam.list_groups().map_err(AppError::internal)?))
+}
+
+pub async fn create_group(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<SaveTeamGroupInput>,
+) -> Result<Json<TeamGroup>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let group = team.iam.create_group(input).map_err(AppError::bad_request)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:CREATE_GROUP",
+            &format!("Created group '{}' ({} members)", group.name, group.member_user_ids.len()),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(group))
+}
+
+pub async fn update_group(
+    State(state): State<Arc<WebState>>,
+    Path(group_id): Path<String>,
+    Json(input): Json<SaveTeamGroupInput>,
+) -> Result<Json<TeamGroup>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let group = team.iam.update_group(&group_id, input).map_err(AppError::bad_request)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:UPDATE_GROUP",
+            &format!("Updated group '{}' ({} members)", group.name, group.member_user_ids.len()),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(group))
+}
+
+pub async fn delete_group(
+    State(state): State<Arc<WebState>>,
+    Path(group_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    team.iam.delete_group(&group_id).map_err(AppError::bad_request)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:DELETE_GROUP",
+            &format!("Deleted group_id='{group_id}'"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+pub async fn list_grants(
+    State(state): State<Arc<WebState>>,
+    Query(query): Query<ListGrantsQuery>,
+) -> Result<Json<Vec<ConnectionGrant>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    Ok(Json(team.iam.list_grants(query.connection_id.as_deref()).map_err(AppError::internal)?))
+}
+
+pub async fn upsert_grant(
+    State(state): State<Arc<WebState>>,
+    Json(input): Json<SaveConnectionGrantInput>,
+) -> Result<Json<ConnectionGrant>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let grant = team.iam.upsert_grant(input, &actor.username).map_err(AppError::bad_request)?;
+    let scope_desc = if grant.all_databases {
+        "*".to_string()
+    } else {
+        grant.databases.join(",")
+    };
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:UPSERT_GRANT",
+            &format!(
+                "Granted connection='{}' dbs='{}' to {}:{} (query={}, dml={}, ddl={}, export={}, admin={})",
+                grant.connection_id,
+                scope_desc,
+                grant.subject_type.as_str(),
+                grant.subject_id,
+                grant.perms.can_query,
+                grant.perms.can_dml,
+                grant.perms.can_ddl,
+                grant.perms.can_export,
+                grant.perms.can_admin
+            ),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(grant))
+}
+
+pub async fn delete_grant(
+    State(state): State<Arc<WebState>>,
+    Path(grant_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let removed = team.iam.delete_grant(&grant_id).map_err(AppError::internal)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:DELETE_GRANT",
+            &format!("Revoked grant_id='{grant_id}' (removed={removed})"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+pub async fn list_sessions(State(state): State<Arc<WebState>>) -> Result<Json<Vec<TeamSessionInfo>>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    Ok(Json(team.iam.list_active_sessions().map_err(AppError::internal)?))
+}
+
+pub async fn revoke_session(
+    State(state): State<Arc<WebState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    let removed = team.iam.revoke_session_by_id(&session_id).map_err(AppError::internal)?;
+    if removed {
+        dbx_core::query::pl_debug::pl_debug_revoke_web_owner_core(&state.app, &session_id);
+        state.app.session_credentials.clear_owner(&session_id);
+    }
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Management,
+            "IAM:REVOKE_SESSION",
+            &format!("Force-revoked session_id='{session_id}'"),
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    Ok(Json(serde_json::json!({ "ok": true, "removed": removed })))
+}
+
+pub async fn query_audit_events(
+    State(state): State<Arc<WebState>>,
+    Json(mut filter): Json<AuditQueryFilter>,
+) -> Result<Json<AuditQueryPage>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    // Ordinary members may only query their own execution audit events.
+    if !actor.role.can_view_all_audit() {
+        filter.user_id = Some(actor.user_id.clone());
+        filter.username = None;
+    }
+    let page = team.audit.query_events(&filter).map_err(AppError::internal)?;
+    Ok(Json(page))
+}
+
+pub async fn verify_audit_chain(
+    State(state): State<Arc<WebState>>,
+) -> Result<Json<AuditChainVerifyResult>, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let result = team.audit.verify_hash_chain(None).map_err(AppError::internal)?;
+    Ok(Json(result))
+}
+
+pub async fn export_audit_csv(
+    State(state): State<Arc<WebState>>,
+    Json(filter): Json<AuditQueryFilter>,
+) -> Result<Response, AppError> {
+    let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
+    let actor = team.require_principal().map_err(AppError::unauthorized)?;
+    team.audit
+        .record_management_event(
+            &actor,
+            AuditCategory::Export,
+            "AUDIT:EXPORT_CSV",
+            "Exported audit log to CSV",
+            AuditDecision::Allowed,
+            AuditStatus::Ok,
+            None,
+        )
+        .map_err(AppError::internal)?;
+    let csv_body = team.audit.export_csv(&filter).map_err(AppError::internal)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"dbx-audit-events.csv\""),
+        ],
+        csv_body,
+    )
+        .into_response())
+}

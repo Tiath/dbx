@@ -468,7 +468,7 @@ pub async fn ai_stream(
     let (tx, rx) = tokio::sync::broadcast::channel::<String>(256);
 
     let sid = session_id.clone();
-    tokio::spawn(async move {
+    tokio::spawn(dbx_core::team::inherit_current_principal(async move {
         let result = dbx_core::ai::stream(&sid, &request, &cancelled, |chunk: AiStreamChunk| {
             let json = serde_json::to_string(&chunk).unwrap_or_default();
             let _ = tx.send(json);
@@ -489,7 +489,7 @@ pub async fn ai_stream(
         }
 
         dbx_core::ai::unregister_stream(&sid).await;
-    });
+    }));
 
     let stream = async_stream::stream! {
         let mut rx = rx;
@@ -586,10 +586,9 @@ pub async fn ai_agent_stream(
     let req_max_tokens = request.max_tokens;
     let is_agent_mode = body.mode == "agent";
     let tx2 = tx.clone();
-    tokio::task::spawn_blocking(move || {
-        let rt =
-            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("failed to create agent runtime");
-        rt.block_on(async move {
+    let credential_owner = dbx_core::session_credentials::current_credential_owner();
+    let agent_task = dbx_core::team::inherit_current_principal(
+        dbx_core::session_credentials::with_credential_owner(credential_owner, async move {
             let result = run_agent_loop(
                 &req_config,
                 &req_system_prompt,
@@ -612,7 +611,12 @@ pub async fn ai_agent_stream(
             }
 
             dbx_core::ai::unregister_stream(&sid).await;
-        });
+        }),
+    );
+    tokio::task::spawn_blocking(move || {
+        let rt =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("failed to create agent runtime");
+        rt.block_on(agent_task);
     });
 
     let stream = async_stream::stream! {

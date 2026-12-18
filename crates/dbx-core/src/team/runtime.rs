@@ -1,0 +1,853 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::connection::AppState;
+use crate::models::connection::{ConnectionConfig, DatabaseType};
+use crate::query_execution_sql::strip_sql_comments_and_literals;
+
+use super::audit::{
+    AuditCategory, AuditDecision, AuditFinishInput, AuditStartInput, AuditStatus, AuditTicket, TeamAuditStore,
+};
+use super::classifier::{
+    classify_mongo_aggregate, classify_mongo_run_command, classify_redis_command, classify_sql,
+    extract_redis_select_db, ClassifiedOperation,
+};
+use super::iam::{EffectiveConnectionAccess, TeamIamStore};
+use super::principal::{current_principal, is_sql_audit_active, OperationPerm, Principal, TeamRole};
+
+const HANDLE_TTL_SECS: i64 = 24 * 3600;
+const MAX_TRACKED_HANDLES: usize = 32_768;
+
+pub struct TeamRuntimeConfig {
+    pub iam_db_path: std::path::PathBuf,
+    pub audit_db_path: std::path::PathBuf,
+    pub audit_metadata: bool,
+    pub session_ttl_secs: i64,
+    pub session_idle_secs: i64,
+}
+
+impl TeamRuntimeConfig {
+    pub fn from_data_dir(data_dir: &Path) -> Self {
+        let audit_dir = std::env::var_os("DBX_AUDIT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| data_dir.to_path_buf());
+        let audit_metadata = std::env::var("DBX_AUDIT_LEVEL")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
+        let session_ttl_secs = std::env::var("DBX_SESSION_TTL_HOURS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&h| h > 0)
+            .map(|h| h * 3600)
+            .unwrap_or(12 * 3600);
+        let session_idle_secs = std::env::var("DBX_SESSION_IDLE_MINUTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&m| m > 0)
+            .map(|m| m * 60)
+            .unwrap_or(60 * 60);
+        Self {
+            iam_db_path: data_dir.join("team.db"),
+            audit_db_path: audit_dir.join("audit.db"),
+            audit_metadata,
+            session_ttl_secs,
+            session_idle_secs,
+        }
+    }
+}
+
+pub struct TeamRuntime {
+    pub iam: Arc<TeamIamStore>,
+    pub audit: Arc<TeamAuditStore>,
+    pub audit_metadata: bool,
+    pub session_ttl_secs: i64,
+    pub session_idle_secs: i64,
+    handle_owners: Mutex<HashMap<String, (String, i64)>>,
+}
+
+impl TeamRuntime {
+    pub async fn open(cfg: TeamRuntimeConfig) -> Result<Self, String> {
+        let iam = Arc::new(TeamIamStore::open(&cfg.iam_db_path).await?);
+        let audit = Arc::new(TeamAuditStore::open(&cfg.audit_db_path).await?);
+        Ok(Self {
+            iam,
+            audit,
+            audit_metadata: cfg.audit_metadata,
+            session_ttl_secs: cfg.session_ttl_secs,
+            session_idle_secs: cfg.session_idle_secs,
+            handle_owners: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn require_principal(&self) -> Result<Arc<Principal>, String> {
+        current_principal().ok_or_else(|| "Permission denied: unauthenticated execution context".to_string())
+    }
+
+    pub fn claim_handle(&self, kind: &str, handle_id: &str) {
+        if handle_id.is_empty() {
+            return;
+        }
+        let Some(principal) = current_principal() else {
+            return;
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let key = format!("{kind}:{handle_id}");
+        if let Ok(mut map) = self.handle_owners.lock() {
+            if map.len() >= MAX_TRACKED_HANDLES {
+                map.retain(|_, (_, ts)| now.saturating_sub(*ts) < HANDLE_TTL_SECS);
+            }
+            map.insert(key, (principal.user_id.clone(), now));
+        }
+    }
+
+    pub fn verify_handle_owner(&self, kind: &str, handle_id: &str) -> Result<(), String> {
+        let principal = self.require_principal()?;
+        if principal.is_system || principal.role == TeamRole::Admin {
+            return Ok(());
+        }
+        let key = format!("{kind}:{handle_id}");
+        let owner_matches = self
+            .handle_owners
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).map(|(owner, _)| owner == &principal.user_id))
+            .unwrap_or(false);
+        if owner_matches {
+            Ok(())
+        } else {
+            Err("Resource not found or not owned by current user".to_string())
+        }
+    }
+
+    pub fn release_handle(&self, kind: &str, handle_id: &str) {
+        let key = format!("{kind}:{handle_id}");
+        if let Ok(mut map) = self.handle_owners.lock() {
+            map.remove(&key);
+        }
+    }
+
+    pub fn check_connection_pool_access(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        database: Option<&str>,
+    ) -> Result<(), String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        if principal.is_system || principal.role == TeamRole::Admin {
+            return Ok(());
+        }
+        let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+        if access.allows_database(database) {
+            return Ok(());
+        }
+        let reason = if !access.allowed {
+            format!("User '{}' is not authorized to access connection '{}'", principal.username, base_id)
+        } else {
+            format!(
+                "User '{}' is not authorized to access database '{}' on connection '{}'",
+                principal.username,
+                database.unwrap_or(""),
+                base_id
+            )
+        };
+        let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Execution,
+            source: "pool_gate".to_string(),
+            origin: "user".to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: database.unwrap_or("").to_string(),
+            schema_name: String::new(),
+            operation_perm: OperationPerm::Query,
+            statement_type: "CONNECT".to_string(),
+            statement_text: format!("CONNECT database={}", database.unwrap_or("*")),
+            execution_id: None,
+        };
+        let _ = self.audit.record_immediate(
+            start,
+            AuditDecision::Denied,
+            Some(&reason),
+            AuditStatus::Denied,
+            Some(&reason),
+        );
+        Err(reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_and_begin_sql(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        database: &str,
+        schema: Option<&str>,
+        sql: &str,
+        source: &str,
+        origin: &str,
+        execution_id: Option<&str>,
+    ) -> Result<Option<AuditTicket>, String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        let db_type = config.map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+        let classified = classify_sql(sql, db_type);
+        let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
+
+        if !principal.is_system && principal.role != TeamRole::Admin {
+            let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            if let Err(deny_reason) = validate_sql_access(&principal, &access, config, database, sql, classified) {
+                let start = AuditStartInput {
+                    principal,
+                    category: AuditCategory::Execution,
+                    source: source.to_string(),
+                    origin: origin.to_string(),
+                    connection_id: base_id.to_string(),
+                    connection_name: conn_name,
+                    db_type: db_type_str,
+                    db_host,
+                    database_name: database.to_string(),
+                    schema_name: schema.unwrap_or("").to_string(),
+                    operation_perm: classified.perm,
+                    statement_type: classified.statement_type.to_string(),
+                    statement_text: sql.to_string(),
+                    execution_id: execution_id.map(str::to_string),
+                };
+                self.audit.record_immediate(
+                    start,
+                    AuditDecision::Denied,
+                    Some(&deny_reason),
+                    AuditStatus::Denied,
+                    Some(&deny_reason),
+                )?;
+                return Err(deny_reason);
+            }
+        }
+
+        if is_sql_audit_active() || principal.is_system {
+            return Ok(None);
+        }
+        if origin == "system_metadata" && !self.audit_metadata && classified.perm == OperationPerm::Query {
+            return Ok(None);
+        }
+
+        if let Some(exec_id) = execution_id {
+            self.claim_handle("query", exec_id);
+        }
+
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Execution,
+            source: source.to_string(),
+            origin: origin.to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: database.to_string(),
+            schema_name: schema.unwrap_or("").to_string(),
+            operation_perm: classified.perm,
+            statement_type: classified.statement_type.to_string(),
+            statement_text: sql.to_string(),
+            execution_id: execution_id.map(str::to_string),
+        };
+        self.audit.begin_execution(start).map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_and_begin_redis(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        db_index: Option<u32>,
+        command_display: &str,
+        classified_override: Option<ClassifiedOperation>,
+        source: &str,
+        origin: &str,
+    ) -> Result<Option<AuditTicket>, String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        let classified = classified_override.unwrap_or_else(|| classify_redis_command(command_display));
+        let db_str = db_index.map(|d| d.to_string()).unwrap_or_default();
+        let (conn_name, db_type_str, db_host) = describe_connection_with_default(base_id, config, "redis");
+
+        if !principal.is_system && principal.role != TeamRole::Admin {
+            let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            let target_db = if db_str.is_empty() { None } else { Some(db_str.as_str()) };
+            let mut deny_reason = None;
+            if !access.allows_operation(target_db, classified.perm) {
+                deny_reason = Some(format!(
+                    "Permission denied: '{}' operation ({}) is not granted on Redis connection '{}' db '{}'",
+                    classified.perm.as_str(),
+                    classified.statement_type,
+                    conn_name,
+                    db_str
+                ));
+            } else if let Some(select_db) = extract_redis_select_db(command_display) {
+                let sel_str = select_db.to_string();
+                if !access.allows_database(Some(&sel_str)) {
+                    deny_reason = Some(format!(
+                        "Permission denied: SELECT db '{sel_str}' is outside authorized database scope"
+                    ));
+                }
+            }
+            if let Some(reason) = deny_reason {
+                let start = AuditStartInput {
+                    principal,
+                    category: AuditCategory::Execution,
+                    source: source.to_string(),
+                    origin: origin.to_string(),
+                    connection_id: base_id.to_string(),
+                    connection_name: conn_name,
+                    db_type: db_type_str,
+                    db_host,
+                    database_name: db_str,
+                    schema_name: String::new(),
+                    operation_perm: classified.perm,
+                    statement_type: classified.statement_type.to_string(),
+                    statement_text: command_display.to_string(),
+                    execution_id: None,
+                };
+                self.audit
+                    .record_immediate(start, AuditDecision::Denied, Some(&reason), AuditStatus::Denied, Some(&reason))?;
+                return Err(reason);
+            }
+        }
+
+        if principal.is_system
+            || (origin == "system_metadata" && !self.audit_metadata && classified.perm == OperationPerm::Query)
+        {
+            return Ok(None);
+        }
+
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Execution,
+            source: source.to_string(),
+            origin: origin.to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: db_str,
+            schema_name: String::new(),
+            operation_perm: classified.perm,
+            statement_type: classified.statement_type.to_string(),
+            statement_text: command_display.to_string(),
+            execution_id: None,
+        };
+        self.audit.begin_execution(start).map(Some)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_and_begin_mongo(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        database: Option<&str>,
+        classified: ClassifiedOperation,
+        statement_display: &str,
+        source: &str,
+        origin: &str,
+    ) -> Result<Option<AuditTicket>, String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        let db_name = database.unwrap_or("");
+        let (conn_name, db_type_str, db_host) = describe_connection_with_default(base_id, config, "mongodb");
+
+        if !principal.is_system && principal.role != TeamRole::Admin {
+            let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            let db_opt = if db_name.is_empty() { None } else { Some(db_name) };
+            if !access.allows_operation(db_opt, classified.perm) {
+                let reason = format!(
+                    "Permission denied: '{}' operation ({}) is not granted on MongoDB connection '{}' database '{}'",
+                    classified.perm.as_str(),
+                    classified.statement_type,
+                    conn_name,
+                    db_name
+                );
+                let start = AuditStartInput {
+                    principal,
+                    category: AuditCategory::Execution,
+                    source: source.to_string(),
+                    origin: origin.to_string(),
+                    connection_id: base_id.to_string(),
+                    connection_name: conn_name,
+                    db_type: db_type_str,
+                    db_host,
+                    database_name: db_name.to_string(),
+                    schema_name: String::new(),
+                    operation_perm: classified.perm,
+                    statement_type: classified.statement_type.to_string(),
+                    statement_text: statement_display.to_string(),
+                    execution_id: None,
+                };
+                self.audit
+                    .record_immediate(start, AuditDecision::Denied, Some(&reason), AuditStatus::Denied, Some(&reason))?;
+                return Err(reason);
+            }
+        }
+
+        if principal.is_system
+            || (origin == "system_metadata" && !self.audit_metadata && classified.perm == OperationPerm::Query)
+        {
+            return Ok(None);
+        }
+
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Execution,
+            source: source.to_string(),
+            origin: origin.to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: db_name.to_string(),
+            schema_name: String::new(),
+            operation_perm: classified.perm,
+            statement_type: classified.statement_type.to_string(),
+            statement_text: statement_display.to_string(),
+            execution_id: None,
+        };
+        self.audit.begin_execution(start).map(Some)
+    }
+
+    pub fn authorize_and_record_export(
+        &self,
+        connection_id: &str,
+        config: Option<&ConnectionConfig>,
+        database: Option<&str>,
+        export_kind: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let base_id = base_connection_id(connection_id);
+        let principal = self.require_principal()?;
+        let (conn_name, db_type_str, db_host) = describe_connection(base_id, config);
+        let db_name = database.unwrap_or("");
+
+        if !principal.is_system && principal.role != TeamRole::Admin {
+            let access = self.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            if !access.allows_operation(database, OperationPerm::Export) {
+                let reason = format!(
+                    "Permission denied: export permission is not granted on connection '{}' database '{}'",
+                    conn_name, db_name
+                );
+                let start = AuditStartInput {
+                    principal,
+                    category: AuditCategory::Export,
+                    source: "export".to_string(),
+                    origin: "user".to_string(),
+                    connection_id: base_id.to_string(),
+                    connection_name: conn_name,
+                    db_type: db_type_str,
+                    db_host,
+                    database_name: db_name.to_string(),
+                    schema_name: String::new(),
+                    operation_perm: OperationPerm::Export,
+                    statement_type: export_kind.to_string(),
+                    statement_text: detail.to_string(),
+                    execution_id: None,
+                };
+                self.audit
+                    .record_immediate(start, AuditDecision::Denied, Some(&reason), AuditStatus::Denied, Some(&reason))?;
+                return Err(reason);
+            }
+        }
+
+        let start = AuditStartInput {
+            principal,
+            category: AuditCategory::Export,
+            source: "export".to_string(),
+            origin: "user".to_string(),
+            connection_id: base_id.to_string(),
+            connection_name: conn_name,
+            db_type: db_type_str,
+            db_host,
+            database_name: db_name.to_string(),
+            schema_name: String::new(),
+            operation_perm: OperationPerm::Export,
+            statement_type: export_kind.to_string(),
+            statement_text: detail.to_string(),
+            execution_id: None,
+        };
+        self.audit.record_immediate(start, AuditDecision::Allowed, None, AuditStatus::Ok, None)
+    }
+
+    pub fn finish_ticket(&self, ticket: Option<AuditTicket>, finish: AuditFinishInput) {
+        if let Some(ticket) = ticket {
+            if let Err(err) = self.audit.finish_execution(ticket, finish) {
+                log::error!("[team-audit] failed to finalize audit event: {err}");
+            }
+        }
+    }
+}
+
+pub fn base_connection_id(pool_or_conn_id: &str) -> &str {
+    pool_or_conn_id.split(':').next().unwrap_or(pool_or_conn_id)
+}
+
+fn describe_connection(connection_id: &str, config: Option<&ConnectionConfig>) -> (String, String, String) {
+    describe_connection_with_default(connection_id, config, "unknown")
+}
+
+fn describe_connection_with_default(
+    connection_id: &str,
+    config: Option<&ConnectionConfig>,
+    default_db_type: &str,
+) -> (String, String, String) {
+    let Some(cfg) = config else {
+        return (connection_id.to_string(), default_db_type.to_string(), String::new());
+    };
+    let db_type_str = if cfg.is_starrocks() {
+        "starrocks".to_string()
+    } else if let Ok(serde_json::Value::String(s)) = serde_json::to_value(cfg.db_type) {
+        s
+    } else {
+        default_db_type.to_string()
+    };
+    let host_port = if cfg.host.is_empty() {
+        String::new()
+    } else if cfg.port > 0 {
+        format!("{}:{}", cfg.host, cfg.port)
+    } else {
+        cfg.host.clone()
+    };
+    (cfg.name.clone(), db_type_str, host_port)
+}
+
+fn validate_sql_access(
+    principal: &Principal,
+    access: &EffectiveConnectionAccess,
+    config: Option<&ConnectionConfig>,
+    database: &str,
+    sql: &str,
+    classified: ClassifiedOperation,
+) -> Result<(), String> {
+    if !access.allowed {
+        return Err(format!(
+            "Permission denied: user '{}' has no access to connection '{}'",
+            principal.username, access.connection_id
+        ));
+    }
+    let db_opt = if database.trim().is_empty() { None } else { Some(database.trim()) };
+    if !access.allows_database(db_opt) {
+        return Err(format!(
+            "Permission denied: database '{}' is not in the authorized scope for user '{}'",
+            database, principal.username
+        ));
+    }
+    if !access.perms.allows(classified.perm) {
+        return Err(format!(
+            "Permission denied: '{}' permission is required for {} statement",
+            classified.perm.as_str(),
+            classified.statement_type
+        ));
+    }
+
+    // For MySQL / StarRocks / Doris connections with restricted database scope, block `USE other_db`
+    // and cross-database table references (`FROM other_db.tbl`, `JOIN other_db.tbl`, `UPDATE other_db.tbl`, etc.).
+    let is_mysql_family = config.is_none_or(|cfg| {
+        cfg.is_starrocks()
+            || cfg.is_doris()
+            || matches!(cfg.db_type, DatabaseType::Mysql | DatabaseType::StarRocks | DatabaseType::Doris)
+    });
+    if !access.all_databases && is_mysql_family {
+        for ref_db in extract_mysql_referenced_databases(sql) {
+            if !access.allows_database(Some(&ref_db)) {
+                return Err(format!(
+                    "Permission denied: SQL references unauthorized database '{ref_db}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract database names referenced via `USE <db>` or two-part object qualifiers after
+/// table-introducing keywords (`FROM db.tbl`, `JOIN db.tbl`, `INTO db.tbl`, `UPDATE db.tbl`, `TABLE db.tbl`).
+pub fn extract_mysql_referenced_databases(sql: &str) -> Vec<String> {
+    let stripped = strip_sql_comments_and_literals(sql);
+    let mut out = Vec::new();
+    let raw_tokens: Vec<&str> = stripped
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '(' | ')' | ';'))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let unquote = |ident: &str| -> String {
+        ident.trim_matches(|c| matches!(c, '`' | '"')).trim().to_string()
+    };
+
+    for idx in 0..raw_tokens.len() {
+        let upper = raw_tokens[idx].to_ascii_uppercase();
+        if upper == "USE" {
+            if let Some(target) = raw_tokens.get(idx + 1) {
+                let db = unquote(target);
+                if !db.is_empty() {
+                    out.push(db);
+                }
+            }
+        } else if matches!(
+            upper.as_str(),
+            "FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE" | "TRUNCATE" | "DESC" | "DESCRIBE"
+        ) {
+            if let Some(mut next) = raw_tokens.get(idx + 1).copied() {
+                if next.eq_ignore_ascii_case("TABLE") || next.eq_ignore_ascii_case("ONLY") {
+                    if let Some(after) = raw_tokens.get(idx + 2).copied() {
+                        next = after;
+                    }
+                }
+                if let Some((first_part, rest)) = next.split_once('.') {
+                    let db = unquote(first_part);
+                    let obj = unquote(rest);
+                    if !db.is_empty() && !obj.is_empty() {
+                        out.push(db);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Async helper used across `dbx-core` to resolve connection config and run a closure with it.
+pub async fn lookup_connection_config(state: &AppState, connection_id: &str) -> Option<ConnectionConfig> {
+    let base_id = base_connection_id(connection_id);
+    let configs = state.configs.read().await;
+    configs.get(base_id).cloned()
+}
+
+pub async fn team_begin_sql(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    sql: &str,
+    source: &str,
+    origin: &str,
+    execution_id: Option<&str>,
+) -> Result<Option<AuditTicket>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(None);
+    };
+    let cfg = lookup_connection_config(state, connection_id).await;
+    team.authorize_and_begin_sql(connection_id, cfg.as_ref(), database, schema, sql, source, origin, execution_id)
+}
+
+pub async fn team_begin_sql_batch(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: Option<&str>,
+    statements: &[impl AsRef<str>],
+    source: &str,
+    execution_id: Option<&str>,
+) -> Result<Vec<Option<AuditTicket>>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(Vec::new());
+    };
+    let cfg = lookup_connection_config(state, connection_id).await;
+    let mut tickets = Vec::with_capacity(statements.len());
+    for stmt in statements {
+        match team.authorize_and_begin_sql(
+            connection_id,
+            cfg.as_ref(),
+            database,
+            schema,
+            stmt.as_ref(),
+            source,
+            "user",
+            execution_id,
+        ) {
+            Ok(ticket) => tickets.push(ticket),
+            Err(err) => {
+                for opened in tickets.into_iter().flatten() {
+                    team.finish_ticket(
+                        Some(opened),
+                        AuditFinishInput {
+                            status: AuditStatus::Cancelled,
+                            error_message: Some(
+                                "Aborted before execution because another statement in batch was rejected".to_string(),
+                            ),
+                            affected_rows: None,
+                            returned_rows: None,
+                            duration_ms_override: Some(0),
+                        },
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(tickets)
+}
+
+pub async fn team_check_sql_permission_only(state: &AppState, pool_or_conn_id: &str, sql: &str) -> Result<(), String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(());
+    };
+    let principal = team.require_principal()?;
+    if principal.is_system || principal.role == TeamRole::Admin {
+        return Ok(());
+    }
+    let base_id = base_connection_id(pool_or_conn_id);
+    let cfg = lookup_connection_config(state, base_id).await;
+    let db_from_pool =
+        pool_or_conn_id.split_once(':').map(|(_, rest)| rest.split(':').next().unwrap_or("")).unwrap_or("");
+    let db_type = cfg.as_ref().map(|c| c.db_type).unwrap_or(DatabaseType::Mysql);
+    let classified = classify_sql(sql, db_type);
+    let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+    validate_sql_access(&principal, &access, cfg.as_ref(), db_from_pool, sql, classified)
+}
+
+pub async fn team_begin_redis(
+    state: &AppState,
+    connection_id: &str,
+    db_index: Option<u32>,
+    command_display: &str,
+    classified_override: Option<ClassifiedOperation>,
+    source: &str,
+    origin: &str,
+) -> Result<Option<AuditTicket>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(None);
+    };
+    let cfg = lookup_connection_config(state, connection_id).await;
+    team.authorize_and_begin_redis(
+        connection_id,
+        cfg.as_ref(),
+        db_index,
+        command_display,
+        classified_override,
+        source,
+        origin,
+    )
+}
+
+pub async fn team_begin_mongo(
+    state: &AppState,
+    connection_id: &str,
+    database: Option<&str>,
+    classified: ClassifiedOperation,
+    statement_display: &str,
+    source: &str,
+    origin: &str,
+) -> Result<Option<AuditTicket>, String> {
+    let Some(team) = state.team_runtime() else {
+        return Ok(None);
+    };
+    let cfg = lookup_connection_config(state, connection_id).await;
+    team.authorize_and_begin_mongo(connection_id, cfg.as_ref(), database, classified, statement_display, source, origin)
+}
+
+pub async fn team_begin_mongo_aggregate(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    collection: &str,
+    pipeline_json: &str,
+) -> Result<Option<AuditTicket>, String> {
+    let classified = classify_mongo_aggregate(pipeline_json);
+    let stmt = format!("db.{collection}.aggregate({pipeline_json})");
+    team_begin_mongo(state, connection_id, Some(database), classified, &stmt, "mongo", "user").await
+}
+
+pub async fn team_begin_mongo_run_command(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    command_json: &str,
+) -> Result<Option<AuditTicket>, String> {
+    let classified = classify_mongo_run_command(command_json);
+    let stmt = format!("db.runCommand({command_json})");
+    team_begin_mongo(state, connection_id, Some(database), classified, &stmt, "mongo", "user").await
+}
+
+pub fn team_finish_ok(
+    state: &AppState,
+    ticket: Option<AuditTicket>,
+    affected_rows: Option<u64>,
+    returned_rows: Option<u64>,
+) {
+    if let (Some(team), Some(t)) = (state.team_runtime(), ticket) {
+        team.finish_ticket(
+            Some(t),
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows,
+                returned_rows,
+                duration_ms_override: None,
+            },
+        );
+    }
+}
+
+pub fn team_finish_result<T, E: std::fmt::Display>(
+    state: &AppState,
+    ticket: Option<AuditTicket>,
+    result: &Result<T, E>,
+    cancelled: bool,
+    counts_fn: impl FnOnce(&T) -> (Option<u64>, Option<u64>),
+) {
+    let Some(team) = state.team_runtime() else {
+        return;
+    };
+    let Some(t) = ticket else {
+        return;
+    };
+    let finish = match result {
+        Ok(val) => {
+            let (affected_rows, returned_rows) = counts_fn(val);
+            AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows,
+                returned_rows,
+                duration_ms_override: None,
+            }
+        }
+        Err(err) => AuditFinishInput {
+            status: if cancelled { AuditStatus::Cancelled } else { AuditStatus::Error },
+            error_message: Some(err.to_string()),
+            affected_rows: None,
+            returned_rows: None,
+            duration_ms_override: None,
+        },
+    };
+    team.finish_ticket(Some(t), finish);
+}
+
+pub fn team_finish_batch_tickets<E: std::fmt::Display>(
+    state: &AppState,
+    tickets: Vec<Option<AuditTicket>>,
+    outcome: Result<(Option<u64>, Option<u64>), &E>,
+    cancelled: bool,
+) {
+    let Some(team) = state.team_runtime() else {
+        return;
+    };
+    for ticket in tickets.into_iter().flatten() {
+        let finish = match outcome {
+            Ok((affected_rows, returned_rows)) => AuditFinishInput {
+                status: AuditStatus::Ok,
+                error_message: None,
+                affected_rows,
+                returned_rows,
+                duration_ms_override: None,
+            },
+            Err(err) => AuditFinishInput {
+                status: if cancelled { AuditStatus::Cancelled } else { AuditStatus::Error },
+                error_message: Some(err.to_string()),
+                affected_rows: None,
+                returned_rows: None,
+                duration_ms_override: None,
+            },
+        };
+        team.finish_ticket(Some(ticket), finish);
+    }
+}

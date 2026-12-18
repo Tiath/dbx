@@ -629,7 +629,7 @@ pub async fn execute_conditional_update(
     let app = state.app.clone();
     let (result_tx, result_rx) = oneshot::channel();
 
-    tokio::spawn(async move {
+    tokio::spawn(dbx_core::team::inherit_current_principal(async move {
         let result = dbx_core::query::execute_sql_statement_with_options_typed(
             &app,
             &req.connection_id,
@@ -665,7 +665,7 @@ pub async fn execute_conditional_update(
             dbx_core::query_cancel::finish_conditional_update(registered, &app.storage, recovery.as_ref(), result)
                 .await;
         let _ = result_tx.send(result.map_err(AppError::from));
-    });
+    }));
 
     let result = match response_timeout {
         Some(timeout) => match tokio::time::timeout(timeout, result_rx).await {
@@ -763,7 +763,8 @@ pub async fn execute_multi(
         dbx_core::query::StatementTimeout::Detach(wait) => {
             // Dropping the join handle only stops waiting. The task owns the
             // registration until the query and any transaction finish.
-            match tokio::time::timeout(wait, tokio::spawn(Box::pin(run))).await {
+            let spawned = tokio::spawn(dbx_core::team::inherit_current_principal(Box::pin(run)));
+            match tokio::time::timeout(wait, spawned).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(AppError::from("Statement task stopped unexpectedly")),
                 Err(_) => Err(AppError::from(dbx_core::query::detached_write_timeout_message(wait))),
@@ -841,6 +842,11 @@ pub async fn cancel_query(
     State(state): State<Arc<WebState>>,
     Json(req): Json<CancelRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("query", &req.execution_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     let cancelled = state.app.running_queries.cancel(&req.execution_id);
     Json(serde_json::json!({ "cancelled": cancelled }))
 }
@@ -850,6 +856,9 @@ pub async fn cancel_conditional_update(
     headers: HeaderMap,
     Json(req): Json<CancelRequest>,
 ) -> Result<Json<dbx_core::query_cancel::CancellationWaitResult>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("query", &req.execution_id).map_err(AppError::forbidden)?;
+    }
     if let Some(binding) = req.type_recovery {
         if req.cancel != Some(false) || binding.execution_id != req.execution_id {
             return Err(AppError::from(
@@ -910,12 +919,26 @@ pub async fn prepare_large_value_download(
     State(state): State<Arc<WebState>>,
     Json(req): Json<LargeValueDownloadRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.request.connection_id).await;
+        team.authorize_and_record_export(
+            &req.request.connection_id,
+            cfg.as_ref(),
+            Some(&req.request.database),
+            "EXPORT:LOB",
+            &format!("LOB download '{}'", req.file_name),
+        )
+        .map_err(AppError::forbidden)?;
+    }
     let mut temporary = tempfile::NamedTempFile::new().map_err(|error| AppError::from(error.to_string()))?;
     dbx_core::query::write_large_value_snapshot(&state.app, req.request, temporary.as_file_mut())
         .await
         .map_err(AppError::from)?;
     let (_, path) = temporary.keep().map_err(|error| AppError::from(error.to_string()))?;
     let download_id = uuid::Uuid::new_v4().to_string();
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("export", &download_id);
+    }
     state.export_files.write().await.insert(
         download_id.clone(),
         crate::state::WebExportFile {
@@ -939,6 +962,10 @@ pub async fn download_large_value(
     State(state): State<Arc<WebState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<axum::response::Response, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("export", &id).map_err(AppError::forbidden)?;
+        team.release_handle("export", &id);
+    }
     let file = state
         .export_files
         .write()
@@ -959,6 +986,17 @@ pub async fn prepare_snapshot_export(
     State(state): State<Arc<WebState>>,
     Json(req): Json<SnapshotExportDownloadRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.request.context.connection_id).await;
+        team.authorize_and_record_export(
+            &req.request.context.connection_id,
+            cfg.as_ref(),
+            Some(&req.request.context.database),
+            "EXPORT:SNAPSHOT",
+            &format!("Snapshot export '{}' ({})", req.file_name, req.request.format),
+        )
+        .map_err(AppError::forbidden)?;
+    }
     let mut temporary = tempfile::NamedTempFile::new().map_err(|error| AppError::from(error.to_string()))?;
     let format = req.request.format.clone();
     dbx_core::query::snapshot_export::write_snapshot_export(&state.app, req.request, temporary.as_file_mut())
@@ -966,6 +1004,9 @@ pub async fn prepare_snapshot_export(
         .map_err(AppError::from)?;
     let (_, path) = temporary.keep().map_err(|error| AppError::from(error.to_string()))?;
     let download_id = uuid::Uuid::new_v4().to_string();
+    if let Some(team) = state.app.team_runtime() {
+        team.claim_handle("export", &download_id);
+    }
     state.export_files.write().await.insert(
         download_id.clone(),
         crate::state::WebExportFile {

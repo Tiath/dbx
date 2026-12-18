@@ -69,6 +69,18 @@ pub struct WebState {
 }
 
 impl WebState {
+    pub fn is_team_mode(&self) -> bool {
+        self.app.team_runtime().is_some()
+    }
+
+    pub fn effective_password_viewer_enabled(&self) -> bool {
+        if self.is_team_mode() {
+            let is_admin = dbx_core::team::current_principal().is_some_and(|p| p.role.is_admin());
+            return self.password_viewer_enabled && is_admin;
+        }
+        self.password_viewer_enabled
+    }
+
     pub async fn remove_sse_channel(&self, id: &str) {
         self.sse_channels.write().await.remove(id);
     }

@@ -52,7 +52,7 @@ pub async fn list_databases_core(state: &AppState, connection_id: &str) -> Resul
     ensure_document_pool(state, connection_id).await?;
     let fallback_database = configured_mongo_database(state, connection_id).await;
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
+    let mut list = match &pool {
         PoolKind::MongoDb(client) => match mongo_driver::list_databases(client).await {
             Ok(databases) => Ok(sort_names(databases)),
             Err(error) if mongo_list_databases_unauthorized(&error) => {
@@ -80,7 +80,17 @@ pub async fn list_databases_core(state: &AppState, connection_id: &str) -> Resul
             }
         }
         _ => Err("Not a MongoDB/Elasticsearch/vector connection".to_string()),
+    }?;
+    if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
+        if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
+            let base_id = crate::team::base_connection_id(connection_id);
+            let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            if !access.all_databases {
+                list.retain(|name| access.allows_listed_database(name));
+            }
+        }
     }
+    Ok(list)
 }
 
 async fn configured_mongo_database(state: &AppState, connection_id: &str) -> Option<String> {
@@ -245,6 +255,16 @@ pub async fn list_collections_core(
     connection_id: &str,
     database: &str,
 ) -> Result<Vec<CollectionInfo>, String> {
+    let _ = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:LIST_COLLECTIONS"),
+        "db.getCollectionInfos()",
+        "mongo",
+        "system_metadata",
+    )
+    .await?;
     ensure_document_pool(state, connection_id).await?;
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
     match &pool {
@@ -364,13 +384,28 @@ pub async fn create_gridfs_bucket_core(
     database: &str,
     bucket: &str,
 ) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::create_gridfs_bucket(client, database, bucket).await,
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS bucket creation".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:GRIDFS_CREATE"),
+        &format!("GridFS.createBucket('{bucket}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::create_gridfs_bucket(client, database, bucket).await,
+            PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS bucket creation".to_string()),
+            _ => Err("Not a MongoDB connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn delete_gridfs_bucket_core(
@@ -379,13 +414,28 @@ pub async fn delete_gridfs_bucket_core(
     database: &str,
     bucket: &str,
 ) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::delete_gridfs_bucket(client, database, bucket).await,
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS bucket deletion".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Ddl, "MONGO:GRIDFS_DROP"),
+        &format!("GridFS.deleteBucket('{bucket}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::delete_gridfs_bucket(client, database, bucket).await,
+            PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS bucket deletion".to_string()),
+            _ => Err("Not a MongoDB connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, None));
+    res
 }
 
 pub async fn download_gridfs_file_core(
@@ -395,13 +445,28 @@ pub async fn download_gridfs_file_core(
     bucket: &str,
     file_id: &str,
 ) -> Result<Vec<u8>, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::download_gridfs_file(client, database, bucket, file_id).await,
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS download".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Export, "MONGO:GRIDFS_DOWNLOAD"),
+        &format!("GridFS.download('{bucket}', '{file_id}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::download_gridfs_file(client, database, bucket, file_id).await,
+            PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS download".to_string()),
+            _ => Err("Not a MongoDB connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (None, Some(1)));
+    res
 }
 
 pub async fn upload_gridfs_file_core(
@@ -413,15 +478,30 @@ pub async fn upload_gridfs_file_core(
     data: &[u8],
     content_type: Option<&str>,
 ) -> Result<String, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            mongo_driver::upload_gridfs_file(client, database, bucket, file_name, data, content_type).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:GRIDFS_UPLOAD"),
+        &format!("GridFS.upload('{bucket}', '{file_name}', bytes={})", data.len()),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                mongo_driver::upload_gridfs_file(client, database, bucket, file_name, data, content_type).await
+            }
+            PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS uploads".to_string()),
+            _ => Err("Not a MongoDB connection".to_string()),
         }
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS uploads".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn delete_gridfs_file_core(
@@ -431,13 +511,28 @@ pub async fn delete_gridfs_file_core(
     bucket: &str,
     file_id: &str,
 ) -> Result<(), String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::delete_gridfs_file(client, database, bucket, file_id).await,
-        PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS file deletion".to_string()),
-        _ => Err("Not a MongoDB connection".to_string()),
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:GRIDFS_DELETE"),
+        &format!("GridFS.delete('{bucket}', '{file_id}')"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::delete_gridfs_file(client, database, bucket, file_id).await,
+            PoolKind::Agent(_) => Err("MongoDB legacy agent does not support GridFS file deletion".to_string()),
+            _ => Err("Not a MongoDB connection".to_string()),
+        }
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,98 +586,116 @@ pub async fn find_documents_core_with_total(
     cursor_pagination: bool,
     include_total: bool,
 ) -> Result<DocumentQueryResult, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => {
-            // Document browser responses must retain BSON type metadata so nested filters
-            // can round-trip ObjectId, Date, and int64 values through Extended JSON.
-            if include_total {
-                mongo_driver::find_documents_extended_json(
-                    client, database, collection, skip, limit, filter, projection, sort, collation,
-                )
-                .await
-            } else {
-                mongo_driver::find_documents_extended_json_without_total(
-                    client, database, collection, skip, limit, filter, projection, sort, collation,
-                )
-                .await
-            }
-        }
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            let _ = (database, skip, projection, collation);
-            dynamodb_driver::find_items(&client, collection, limit, filter, sort, cursor).await
-        }
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            if cursor_pagination {
-                elasticsearch_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor).await
-            } else {
-                elasticsearch_driver::find_documents(&client, collection, skip, limit, filter, sort).await
-            }
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            if cursor_pagination {
-                easysearch_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor).await
-            } else {
-                easysearch_driver::find_documents(&client, collection, skip, limit, filter, sort).await
-            }
-        }
-        PoolKind::Solr(client) => {
-            let client = client.clone();
-            let _ = projection;
-            if cursor_pagination {
-                solr_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor).await
-            } else {
-                solr_driver::find_documents(&client, collection, skip, limit, filter, sort).await
-            }
-        }
-        PoolKind::CouchDb(client) => {
-            let client = client.clone();
-            let _ = projection;
-            if cursor_pagination {
-                couchdb_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor).await
-            } else {
-                couchdb_driver::find_documents(&client, collection, skip, limit, filter, sort).await
-            }
-        }
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::find_documents(&client, collection, skip, limit, filter, sort).await
-        }
-        PoolKind::VectorDb(client) => {
-            let client = client.clone();
-            let _ = (filter, sort);
-            vector_driver::find_documents(&client, database, collection, skip, limit).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let mut params = serde_json::json!({
-                "database": database,
-                "collection": collection,
-                "skip": skip,
-                "limit": limit,
-                "filter": filter,
-                "sort": sort,
-            });
-            if let Some(projection) = projection {
-                params["projection"] = serde_json::json!(projection);
-            }
-            if let Some(collation) = collation {
-                params["collation"] = serde_json::json!(collation);
-            }
-            match client.mongo_find_documents_extended_json(params.clone()).await {
-                Ok(result) => Ok(result),
-                Err(error) if is_unknown_agent_method_error(&error, "find_documents_extended_json") => {
-                    client.mongo_find_documents(params).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:FIND"),
+        &format!(
+            "db.{collection}.find({}).skip({skip}).limit({limit})",
+            filter.unwrap_or("{}")
+        ),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => {
+                if include_total {
+                    mongo_driver::find_documents_extended_json(
+                        client, database, collection, skip, limit, filter, projection, sort, collation,
+                    )
+                    .await
+                } else {
+                    mongo_driver::find_documents_extended_json_without_total(
+                        client, database, collection, skip, limit, filter, projection, sort, collation,
+                    )
+                    .await
                 }
-                Err(error) => Err(error),
             }
+            PoolKind::DynamoDb(client) => {
+                let client = client.clone();
+                let _ = (database, skip, projection, collation);
+                dynamodb_driver::find_items(&client, collection, limit, filter, sort, cursor).await
+            }
+            PoolKind::Elasticsearch(client) => {
+                let client = client.clone();
+                if cursor_pagination {
+                    elasticsearch_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor)
+                        .await
+                } else {
+                    elasticsearch_driver::find_documents(&client, collection, skip, limit, filter, sort).await
+                }
+            }
+            PoolKind::Easysearch(client) => {
+                let client = client.clone();
+                if cursor_pagination {
+                    easysearch_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor)
+                        .await
+                } else {
+                    easysearch_driver::find_documents(&client, collection, skip, limit, filter, sort).await
+                }
+            }
+            PoolKind::Solr(client) => {
+                let client = client.clone();
+                let _ = projection;
+                if cursor_pagination {
+                    solr_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor).await
+                } else {
+                    solr_driver::find_documents(&client, collection, skip, limit, filter, sort).await
+                }
+            }
+            PoolKind::CouchDb(client) => {
+                let client = client.clone();
+                let _ = projection;
+                if cursor_pagination {
+                    couchdb_driver::find_documents_with_cursor(&client, collection, limit, filter, sort, cursor).await
+                } else {
+                    couchdb_driver::find_documents(&client, collection, skip, limit, filter, sort).await
+                }
+            }
+            PoolKind::Meilisearch(client) => {
+                let client = client.clone();
+                crate::db::meilisearch_driver::find_documents(&client, collection, skip, limit, filter, sort).await
+            }
+            PoolKind::VectorDb(client) => {
+                let client = client.clone();
+                let _ = (filter, sort);
+                vector_driver::find_documents(&client, database, collection, skip, limit).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let mut params = serde_json::json!({
+                    "database": database,
+                    "collection": collection,
+                    "skip": skip,
+                    "limit": limit,
+                    "filter": filter,
+                    "sort": sort,
+                });
+                if let Some(projection) = projection {
+                    params["projection"] = serde_json::json!(projection);
+                }
+                if let Some(collation) = collation {
+                    params["collation"] = serde_json::json!(collation);
+                }
+                match client.mongo_find_documents_extended_json(params.clone()).await {
+                    Ok(result) => Ok(result),
+                    Err(error) if is_unknown_agent_method_error(&error, "find_documents_extended_json") => {
+                        client.mongo_find_documents(params).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => Err("Not a MongoDB/Elasticsearch/vector connection".to_string()),
         }
-        _ => Err("Not a MongoDB/Elasticsearch/vector connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |r| (None, Some(r.documents.len() as u64)));
+    res
 }
 
 pub async fn count_document_store_documents_core(
@@ -724,49 +837,64 @@ pub async fn insert_document_core(
     doc_json: &str,
     routing: Option<&str>,
 ) -> Result<String, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::insert_document(client, database, collection, doc_json).await,
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            dynamodb_driver::insert_item(&client, collection, doc_json).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:INSERT_ONE"),
+        &format!("db.{collection}.insertOne({doc_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::insert_document(client, database, collection, doc_json).await,
+            PoolKind::DynamoDb(client) => {
+                let client = client.clone();
+                dynamodb_driver::insert_item(&client, collection, doc_json).await
+            }
+            PoolKind::Elasticsearch(client) => {
+                let client = client.clone();
+                elasticsearch_driver::insert_document(&client, collection, doc_json, routing).await
+            }
+            PoolKind::Easysearch(client) => {
+                let client = client.clone();
+                easysearch_driver::insert_document(&client, collection, doc_json, routing).await
+            }
+            PoolKind::Solr(client) => {
+                let client = client.clone();
+                let _ = routing;
+                solr_driver::insert_document(&client, collection, doc_json).await
+            }
+            PoolKind::CouchDb(client) => {
+                let client = client.clone();
+                let _ = routing;
+                couchdb_driver::insert_document(&client, collection, doc_json).await
+            }
+            PoolKind::Meilisearch(client) => {
+                let client = client.clone();
+                crate::db::meilisearch_driver::insert_document(&client, collection, doc_json).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value = client
+                    .mongo_insert_document(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "doc_json": doc_json,
+                    }))
+                    .await?;
+                Ok(result.get("inserted_id").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            }
+            _ => Err("Not a MongoDB/Elasticsearch connection".to_string()),
         }
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            elasticsearch_driver::insert_document(&client, collection, doc_json, routing).await
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            easysearch_driver::insert_document(&client, collection, doc_json, routing).await
-        }
-        PoolKind::Solr(client) => {
-            let client = client.clone();
-            let _ = routing;
-            solr_driver::insert_document(&client, collection, doc_json).await
-        }
-        PoolKind::CouchDb(client) => {
-            let client = client.clone();
-            let _ = routing;
-            couchdb_driver::insert_document(&client, collection, doc_json).await
-        }
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::insert_document(&client, collection, doc_json).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value = client
-                .mongo_insert_document(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "doc_json": doc_json,
-                }))
-                .await?;
-            Ok(result.get("inserted_id").and_then(|v| v.as_str()).unwrap_or("").to_string())
-        }
-        _ => Err("Not a MongoDB/Elasticsearch connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+    res
 }
 
 pub async fn insert_document_preserving_bson_types_core(
@@ -781,7 +909,19 @@ pub async fn insert_document_preserving_bson_types_core(
     let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
     match &pool {
         PoolKind::MongoDb(client) => {
-            mongo_driver::insert_document_extended_json(client, database, collection, doc_json).await
+            let ticket = crate::team::team_begin_mongo(
+                state,
+                connection_id,
+                Some(database),
+                crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:INSERT_ONE"),
+                &format!("db.{collection}.insertOne({doc_json})"),
+                "mongo",
+                "user",
+            )
+            .await?;
+            let res = mongo_driver::insert_document_extended_json(client, database, collection, doc_json).await;
+            crate::team::team_finish_result(state, ticket, &res, false, |_| (Some(1), None));
+            res
         }
         _ => insert_document_core(state, connection_id, database, collection, doc_json, routing).await,
     }
@@ -796,52 +936,65 @@ pub async fn update_document_core(
     doc_json: &str,
     routing: Option<&str>,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::update_document(client, database, collection, id, doc_json).await,
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            dynamodb_driver::update_item(&client, collection, id, doc_json).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:UPDATE_ONE"),
+        &format!("db.{collection}.updateOne({{\"_id\": \"{id}\"}}, {doc_json})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::update_document(client, database, collection, id, doc_json).await,
+            PoolKind::DynamoDb(client) => {
+                let client = client.clone();
+                dynamodb_driver::update_item(&client, collection, id, doc_json).await
+            }
+            PoolKind::Elasticsearch(client) => {
+                let client = client.clone();
+                elasticsearch_driver::update_document(&client, collection, id, doc_json, routing).await
+            }
+            PoolKind::Easysearch(client) => {
+                let client = client.clone();
+                easysearch_driver::update_document(&client, collection, id, doc_json, routing).await
+            }
+            PoolKind::Solr(client) => {
+                let client = client.clone();
+                let _ = routing;
+                solr_driver::update_document(&client, collection, id, doc_json).await
+            }
+            PoolKind::CouchDb(client) => {
+                let client = client.clone();
+                let _ = routing;
+                couchdb_driver::update_document(&client, collection, id, doc_json).await
+            }
+            PoolKind::Meilisearch(client) => {
+                let client = client.clone();
+                crate::db::meilisearch_driver::update_document(&client, collection, id, doc_json).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value = client
+                    .mongo_update_document(serde_json::json!({
+                        "database": database,
+                        "collection": collection,
+                        "id": id,
+                        "doc_json": doc_json,
+                    }))
+                    .await?;
+                Ok(result.get("modified_count").and_then(|v| v.as_u64()).unwrap_or(0))
+            }
+            _ => Err("Not a MongoDB/Elasticsearch connection".to_string()),
         }
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            // Elasticsearch requires the same custom routing value for writes
-            // as was used to index the document.
-            elasticsearch_driver::update_document(&client, collection, id, doc_json, routing).await
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            easysearch_driver::update_document(&client, collection, id, doc_json, routing).await
-        }
-        PoolKind::Solr(client) => {
-            let client = client.clone();
-            let _ = routing;
-            solr_driver::update_document(&client, collection, id, doc_json).await
-        }
-        PoolKind::CouchDb(client) => {
-            let client = client.clone();
-            let _ = routing;
-            couchdb_driver::update_document(&client, collection, id, doc_json).await
-        }
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::update_document(&client, collection, id, doc_json).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value = client
-                .mongo_update_document(serde_json::json!({
-                    "database": database,
-                    "collection": collection,
-                    "id": id,
-                    "doc_json": doc_json,
-                }))
-                .await?;
-            Ok(result.get("modified_count").and_then(|v| v.as_u64()).unwrap_or(0))
-        }
-        _ => Err("Not a MongoDB/Elasticsearch connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 #[derive(serde::Deserialize)]
@@ -883,72 +1036,89 @@ pub async fn delete_document_core_with_type(
     routing: Option<&str>,
     document_type: Option<&str>,
 ) -> Result<u64, String> {
-    ensure_document_pool(state, connection_id).await?;
-    let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-    let id = match id {
-        DocumentDeleteId::Text(ref text) => text.as_str(),
-        DocumentDeleteId::MongoDocument { bson_document } => {
-            if bson_document.keys().any(|key| key.starts_with('$')) {
-                return Err("Expected a BSON document ID, not an Extended JSON scalar or an operator".into());
-            }
-            let id = serde_json::Value::Object(bson_document);
-            return match &pool {
-                PoolKind::MongoDb(client) => {
-                    mongo_driver::delete_document_by_bson_id(client, database, collection, &id).await
-                }
-                PoolKind::Agent(client) => {
-                    let mut client = client.lock().await;
-                    let result: serde_json::Value = client
-                        .mongo_delete_document(serde_json::json!({
-                            "database": database,
-                            "collection": collection,
-                            "id": { "bsonDocument": id },
-                        }))
-                        .await?;
-                    Ok(result.get("deleted_count").and_then(|v| v.as_u64()).unwrap_or(0))
-                }
-                _ => Err("BSON document IDs are only supported for MongoDB".into()),
-            };
-        }
+    let id_preview = match &id {
+        DocumentDeleteId::Text(t) => t.clone(),
+        DocumentDeleteId::MongoDocument { bson_document } => serde_json::Value::Object(bson_document.clone()).to_string(),
     };
-    match &pool {
-        PoolKind::MongoDb(client) => mongo_driver::delete_document(client, database, collection, id).await,
-        PoolKind::DynamoDb(client) => {
-            let client = client.clone();
-            dynamodb_driver::delete_item(&client, collection, id).await
+    let ticket = crate::team::team_begin_mongo(
+        state,
+        connection_id,
+        Some(database),
+        crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Dml, "MONGO:DELETE_ONE"),
+        &format!("db.{collection}.deleteOne({{\"_id\": {id_preview}}})"),
+        "mongo",
+        "user",
+    )
+    .await?;
+    let res = async {
+        ensure_document_pool(state, connection_id).await?;
+        let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
+        let id = match id {
+            DocumentDeleteId::Text(ref text) => text.as_str(),
+            DocumentDeleteId::MongoDocument { bson_document } => {
+                if bson_document.keys().any(|key| key.starts_with('$')) {
+                    return Err("Expected a BSON document ID, not an Extended JSON scalar or an operator".into());
+                }
+                let id = serde_json::Value::Object(bson_document);
+                return match &pool {
+                    PoolKind::MongoDb(client) => {
+                        mongo_driver::delete_document_by_bson_id(client, database, collection, &id).await
+                    }
+                    PoolKind::Agent(client) => {
+                        let mut client = client.lock().await;
+                        let result: serde_json::Value = client
+                            .mongo_delete_document(serde_json::json!({
+                                "database": database,
+                                "collection": collection,
+                                "id": { "bsonDocument": id },
+                            }))
+                            .await?;
+                        Ok(result.get("deleted_count").and_then(|v| v.as_u64()).unwrap_or(0))
+                    }
+                    _ => Err("BSON document IDs are only supported for MongoDB".into()),
+                };
+            }
+        };
+        match &pool {
+            PoolKind::MongoDb(client) => mongo_driver::delete_document(client, database, collection, id).await,
+            PoolKind::DynamoDb(client) => {
+                let client = client.clone();
+                dynamodb_driver::delete_item(&client, collection, id).await
+            }
+            PoolKind::Elasticsearch(client) => {
+                let client = client.clone();
+                elasticsearch_driver::delete_document(&client, collection, id, document_type, routing).await
+            }
+            PoolKind::Easysearch(client) => {
+                let client = client.clone();
+                easysearch_driver::delete_document(&client, collection, id, document_type, routing).await
+            }
+            PoolKind::Solr(client) => {
+                let client = client.clone();
+                let _ = (document_type, routing);
+                solr_driver::delete_document(&client, collection, id).await
+            }
+            PoolKind::CouchDb(client) => {
+                let client = client.clone();
+                let _ = (document_type, routing);
+                couchdb_driver::delete_document(&client, collection, id).await
+            }
+            PoolKind::Meilisearch(client) => {
+                let client = client.clone();
+                crate::db::meilisearch_driver::delete_document(&client, collection, id).await
+            }
+            PoolKind::Agent(client) => {
+                let mut client = client.lock().await;
+                let result: serde_json::Value =
+                    client.mongo_delete_document(mongo_document_id_params(database, collection, id)).await?;
+                Ok(result.get("deleted_count").and_then(|v| v.as_u64()).unwrap_or(0))
+            }
+            _ => Err("Not a MongoDB/Elasticsearch connection".to_string()),
         }
-        PoolKind::Elasticsearch(client) => {
-            let client = client.clone();
-            // Elasticsearch requires the same custom routing value for writes
-            // as was used to index the document.
-            elasticsearch_driver::delete_document(&client, collection, id, document_type, routing).await
-        }
-        PoolKind::Easysearch(client) => {
-            let client = client.clone();
-            easysearch_driver::delete_document(&client, collection, id, document_type, routing).await
-        }
-        PoolKind::Solr(client) => {
-            let client = client.clone();
-            let _ = (document_type, routing);
-            solr_driver::delete_document(&client, collection, id).await
-        }
-        PoolKind::CouchDb(client) => {
-            let client = client.clone();
-            let _ = (document_type, routing);
-            couchdb_driver::delete_document(&client, collection, id).await
-        }
-        PoolKind::Meilisearch(client) => {
-            let client = client.clone();
-            crate::db::meilisearch_driver::delete_document(&client, collection, id).await
-        }
-        PoolKind::Agent(client) => {
-            let mut client = client.lock().await;
-            let result: serde_json::Value =
-                client.mongo_delete_document(mongo_document_id_params(database, collection, id)).await?;
-            Ok(result.get("deleted_count").and_then(|v| v.as_u64()).unwrap_or(0))
-        }
-        _ => Err("Not a MongoDB/Elasticsearch connection".to_string()),
     }
+    .await;
+    crate::team::team_finish_result(state, ticket, &res, false, |n| (Some(*n), None));
+    res
 }
 
 pub async fn save_meilisearch_document_batch_core(

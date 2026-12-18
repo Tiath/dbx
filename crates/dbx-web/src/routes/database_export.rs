@@ -36,6 +36,18 @@ pub async fn start_database_export(
     Json(body): Json<StartExportRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let mut req = body.request;
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
+        team.authorize_and_record_export(
+            &req.connection_id,
+            cfg.as_ref(),
+            Some(&req.database),
+            "EXPORT:DATABASE",
+            &format!("EXPORT DATABASE {}", req.database),
+        )
+        .map_err(AppError::forbidden)?;
+        team.claim_handle("export", &req.export_id);
+    }
     dbx_core::query::mysql_data_charset_policy::reject_operation(
         &state.app,
         &req.connection_id,
@@ -164,9 +176,14 @@ pub async fn database_export_progress(
 }
 
 pub async fn cancel_database_export(
-    State(_state): State<Arc<WebState>>,
+    State(state): State<Arc<WebState>>,
     Json(req): Json<CancelExportRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("export", &req.export_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     database_export::set_export_cancelled(&req.export_id).await;
     Json(serde_json::json!({ "cancelled": true }))
 }
@@ -175,6 +192,10 @@ pub async fn database_export_download(
     State(state): State<Arc<WebState>>,
     Path(export_id): Path<String>,
 ) -> Result<Response, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+        team.release_handle("export", &export_id);
+    }
     let export_file = state
         .export_files
         .write()

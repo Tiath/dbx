@@ -20,14 +20,18 @@ export interface WelcomeSavedSqlHistoryItem {
   openCount?: number;
 }
 
-defineProps<{
-  connectionStats: { total: number; connected: number; types: number };
-  recentConnections: ConnectionConfig[];
-  savedSqlHistoryItems: WelcomeSavedSqlHistoryItem[];
-  welcomePageMode: WelcomePageMode;
-  appVersion: string;
-  canNewQuery: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    connectionStats: { total: number; connected: number; types: number };
+    recentConnections: ConnectionConfig[];
+    savedSqlHistoryItems: WelcomeSavedSqlHistoryItem[];
+    welcomePageMode: WelcomePageMode;
+    appVersion: string;
+    canNewQuery: boolean;
+    canManageConnections?: boolean;
+  }>(),
+  { canManageConnections: true },
+);
 
 const emit = defineEmits<{
   "open-connection-query": [connectionId: string];
@@ -78,7 +82,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
             </div>
             <h1 class="mt-5 text-xl font-semibold tracking-tight @3xs:mt-6 @2xl:text-3xl @4xl:text-4xl">{{ t("welcome.introTitle") }}</h1>
             <p class="mt-3 max-w-xl text-xs leading-5 text-muted-foreground @2xl:text-sm @2xl:leading-6 @4xl:text-base">{{ t("welcome.introDescription") }}</p>
-            <div class="mt-5 flex flex-wrap items-center gap-2 @2xl:mt-7">
+            <div v-if="canManageConnections" class="mt-5 flex flex-wrap items-center gap-2 @2xl:mt-7">
               <button type="button" class="inline-flex h-9 items-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90" @click="emit('new-connection')">
                 <Plus class="h-4 w-4" /> {{ t("welcome.introNewConnection") }} <ArrowRight class="h-3.5 w-3.5" />
               </button>
@@ -192,7 +196,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
             <div class="text-sm font-medium">{{ t("welcome.shortcuts") }}</div>
           </div>
           <div class="grid min-w-0 gap-1 p-2">
-            <button class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('new-connection')">
+            <button v-if="canManageConnections" class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('new-connection')">
               <Plus class="h-4 w-4 shrink-0" /> <span class="min-w-0 truncate">{{ t("toolbar.newConnection") }}</span>
             </button>
             <button v-if="canNewQuery" class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('new-query')">
@@ -201,7 +205,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
             <button class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('show-history')">
               <History class="h-4 w-4 shrink-0" /> <span class="min-w-0 truncate">{{ t("history.title") }}</span>
             </button>
-            <button class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('import-config', 'dbx')">
+            <button v-if="canManageConnections" class="flex min-w-0 items-center gap-2 overflow-hidden rounded-md px-3 py-2 text-left text-sm hover:bg-muted/50" @click="emit('import-config', 'dbx')">
               <Download class="h-4 w-4 shrink-0" /> <span class="min-w-0 truncate">{{ t("sidebar.import") }}</span>
             </button>
             <div class="mt-2 min-w-0 overflow-hidden rounded-md bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">

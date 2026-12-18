@@ -39,6 +39,18 @@ pub async fn start_query_result_export(
     Json(body): Json<StartQueryResultExportRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let QueryResultExportInvocation { request: mut req, source_client_session_id } = body.request;
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &req.connection_id).await;
+        team.authorize_and_record_export(
+            &req.connection_id,
+            cfg.as_ref(),
+            Some(&req.database),
+            "EXPORT:QUERY_RESULT",
+            &format!("EXPORT QUERY RESULT format={} sql={}", req.format, req.sql),
+        )
+        .map_err(AppError::forbidden)?;
+        team.claim_handle("export", &req.export_id);
+    }
     dbx_core::query::mysql_data_charset_policy::check_export(&state.app, &req.connection_id, &req.format)
         .await
         .map_err(AppError::from)?;
@@ -151,6 +163,11 @@ pub async fn cancel_query_result_export(
     State(state): State<Arc<WebState>>,
     Json(req): Json<CancelQueryResultExportRequest>,
 ) -> Json<serde_json::Value> {
+    if let Some(team) = state.app.team_runtime() {
+        if team.verify_handle_owner("export", &req.export_id).is_err() {
+            return Json(serde_json::json!({ "cancelled": false }));
+        }
+    }
     dbx_core::database_export::set_export_cancelled(&req.export_id).await;
     if let Some(execution_id) = req.execution_id.filter(|id| !id.trim().is_empty()) {
         state.app.running_queries.cancel(&execution_id);
@@ -162,6 +179,10 @@ pub async fn query_result_export_download(
     State(state): State<Arc<WebState>>,
     Path(export_id): Path<String>,
 ) -> Result<Response, AppError> {
+    if let Some(team) = state.app.team_runtime() {
+        team.verify_handle_owner("export", &export_id).map_err(AppError::forbidden)?;
+        team.release_handle("export", &export_id);
+    }
     let export_file = state
         .export_files
         .write()

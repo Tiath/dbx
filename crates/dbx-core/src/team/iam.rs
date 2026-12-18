@@ -1,0 +1,1655 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use argon2::password_hash::rand_core::OsRng;
+use argon2::password_hash::SaltString;
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::db::sqlite::{connect_path_create_if_missing, SqliteHandle};
+
+use super::principal::{OperationPerm, PermSet, TeamRole};
+
+const DEFAULT_TENANT_ID: &str = "default";
+const MAX_LOGIN_ATTEMPTS: i64 = 5;
+const LOGIN_LOCKOUT_SECS: i64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamUser {
+    pub id: String,
+    pub tenant_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: TeamRole,
+    pub enabled: bool,
+    pub must_change_password: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTeamUserInput {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub password: String,
+    pub role: TeamRole,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub must_change_password: bool,
+    #[serde(default)]
+    pub group_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTeamUserInput {
+    pub display_name: Option<String>,
+    pub role: Option<TeamRole>,
+    pub enabled: Option<bool>,
+    pub must_change_password: Option<bool>,
+    pub group_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamGroup {
+    pub id: String,
+    pub tenant_id: String,
+    pub name: String,
+    pub description: String,
+    pub member_user_ids: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveTeamGroupInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub member_user_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantSubjectType {
+    User,
+    Group,
+}
+
+impl GrantSubjectType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Group => "group",
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "group" => Some(Self::Group),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionGrant {
+    pub id: String,
+    pub tenant_id: String,
+    pub connection_id: String,
+    pub subject_type: GrantSubjectType,
+    pub subject_id: String,
+    pub all_databases: bool,
+    pub databases: Vec<String>,
+    pub perms: PermSet,
+    pub created_by: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConnectionGrantInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub connection_id: String,
+    pub subject_type: GrantSubjectType,
+    pub subject_id: String,
+    #[serde(default)]
+    pub all_databases: bool,
+    #[serde(default)]
+    pub databases: Vec<String>,
+    pub perms: PermSet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveConnectionAccess {
+    pub connection_id: String,
+    pub allowed: bool,
+    pub all_databases: bool,
+    pub databases: Vec<String>,
+    pub perms: PermSet,
+}
+
+impl EffectiveConnectionAccess {
+    pub fn denied(connection_id: &str) -> Self {
+        Self {
+            connection_id: connection_id.to_string(),
+            allowed: false,
+            all_databases: false,
+            databases: Vec::new(),
+            perms: PermSet::none(),
+        }
+    }
+
+    pub fn full_admin(connection_id: &str) -> Self {
+        Self {
+            connection_id: connection_id.to_string(),
+            allowed: true,
+            all_databases: true,
+            databases: Vec::new(),
+            perms: PermSet::full(),
+        }
+    }
+
+    pub fn allows_database(&self, database: Option<&str>) -> bool {
+        if !self.allowed {
+            return false;
+        }
+        if self.all_databases {
+            return true;
+        }
+        let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) else {
+            // Connection-level handshake without a target database yet is permitted if at least one DB is granted.
+            return !self.databases.is_empty();
+        };
+        // Metadata system catalogs needed by drivers to inspect the granted databases
+        if matches!(db.to_ascii_lowercase().as_str(), "information_schema" | "pg_catalog") {
+            return true;
+        }
+        self.databases.iter().any(|allowed| allowed.eq_ignore_ascii_case(db))
+    }
+
+    pub fn allows_operation(&self, database: Option<&str>, perm: OperationPerm) -> bool {
+        self.allows_database(database) && self.perms.allows(perm)
+    }
+
+    pub fn allows_listed_database(&self, database: &str) -> bool {
+        if !self.allowed {
+            return false;
+        }
+        if self.all_databases {
+            return true;
+        }
+        let db = database.trim();
+        self.databases.iter().any(|allowed| allowed.eq_ignore_ascii_case(db))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSessionInfo {
+    pub session_id: String,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: TeamRole,
+    pub client_ip: Option<String>,
+    pub user_agent: Option<String>,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthFailure {
+    SetupRequired,
+    InvalidCredentials,
+    Disabled,
+    Locked { retry_after_secs: i64 },
+    Internal(String),
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+pub fn hash_session_token(raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_token.as_bytes());
+    let digest = hasher.finalize();
+    hex_encode(&digest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn hash_password(password: &str) -> Result<String, String> {
+    if password.is_empty() {
+        return Err("Password must not be empty".to_string());
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("Failed to hash password: {e}"))
+}
+
+pub fn verify_password_hash(password: &str, hash_str: &str) -> Result<bool, String> {
+    let parsed = PasswordHash::new(hash_str).map_err(|e| format!("Invalid password hash: {e}"))?;
+    Ok(Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+fn validate_username(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 || trimmed.len() > 64 {
+        return Err("Username must be between 2 and 64 characters".to_string());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@')) {
+        return Err("Username may only contain letters, digits, '_', '-', '.', or '@'".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn encode_db_scope(all_databases: bool, databases: &[String]) -> String {
+    if all_databases || databases.iter().any(|d| d.trim() == "*") {
+        return "\"*\"".to_string();
+    }
+    let cleaned: Vec<String> = databases
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn decode_db_scope(raw: &str) -> (bool, Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed == "*" || trimmed == "\"*\"" {
+        return (true, Vec::new());
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::String(s)) if s.trim() == "*" => (true, Vec::new()),
+        Ok(serde_json::Value::Array(items)) => {
+            let mut dbs = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    let s = s.trim();
+                    if s == "*" {
+                        return (true, Vec::new());
+                    }
+                    if !s.is_empty() {
+                        dbs.push(s.to_string());
+                    }
+                }
+            }
+            (false, dbs)
+        }
+        _ => (false, Vec::new()),
+    }
+}
+
+#[derive(Clone)]
+pub struct TeamIamStore {
+    db: SqliteHandle,
+}
+
+impl TeamIamStore {
+    pub async fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create IAM directory: {e}"))?;
+        }
+        let path_str = path.to_str().ok_or_else(|| "Invalid IAM database path".to_string())?;
+        let db = connect_path_create_if_missing(path_str).await?;
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;
+
+                 CREATE TABLE IF NOT EXISTS team_users (
+                     id TEXT PRIMARY KEY,
+                     tenant_id TEXT NOT NULL DEFAULT 'default',
+                     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                     display_name TEXT NOT NULL,
+                     password_hash TEXT NOT NULL,
+                     role TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     must_change_password INTEGER NOT NULL DEFAULT 0,
+                     failed_attempts INTEGER NOT NULL DEFAULT 0,
+                     locked_until INTEGER,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS team_groups (
+                     id TEXT PRIMARY KEY,
+                     tenant_id TEXT NOT NULL DEFAULT 'default',
+                     name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                     description TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+
+                 CREATE TABLE IF NOT EXISTS team_group_members (
+                     group_id TEXT NOT NULL REFERENCES team_groups(id) ON DELETE CASCADE,
+                     user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                     added_at INTEGER NOT NULL,
+                     PRIMARY KEY (group_id, user_id)
+                 );
+
+                 CREATE TABLE IF NOT EXISTS team_connection_grants (
+                     id TEXT PRIMARY KEY,
+                     tenant_id TEXT NOT NULL DEFAULT 'default',
+                     connection_id TEXT NOT NULL,
+                     subject_type TEXT NOT NULL,
+                     subject_id TEXT NOT NULL,
+                     db_scope_json TEXT NOT NULL,
+                     can_query INTEGER NOT NULL DEFAULT 1,
+                     can_dml INTEGER NOT NULL DEFAULT 0,
+                     can_ddl INTEGER NOT NULL DEFAULT 0,
+                     can_export INTEGER NOT NULL DEFAULT 0,
+                     can_admin INTEGER NOT NULL DEFAULT 0,
+                     created_by TEXT NOT NULL DEFAULT '',
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     UNIQUE (connection_id, subject_type, subject_id)
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_team_grants_subject
+                     ON team_connection_grants(subject_type, subject_id);
+                 CREATE INDEX IF NOT EXISTS idx_team_grants_conn
+                     ON team_connection_grants(connection_id);
+
+                 CREATE TABLE IF NOT EXISTS team_sessions (
+                     token_hash TEXT PRIMARY KEY,
+                     session_id TEXT NOT NULL UNIQUE,
+                     user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                     client_ip TEXT,
+                     user_agent TEXT,
+                     created_at INTEGER NOT NULL,
+                     last_seen_at INTEGER NOT NULL,
+                     expires_at INTEGER NOT NULL
+                 );
+
+                 CREATE INDEX IF NOT EXISTS idx_team_sessions_user
+                     ON team_sessions(user_id);
+
+                 CREATE TABLE IF NOT EXISTS team_user_saved_sql (
+                     id TEXT PRIMARY KEY,
+                     user_id TEXT NOT NULL REFERENCES team_users(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL,
+                     sql_text TEXT NOT NULL,
+                     connection_id TEXT,
+                     database_name TEXT,
+                     updated_at INTEGER NOT NULL
+                 );",
+            )
+            .map_err(|e| format!("Failed to initialize IAM schema: {e}"))
+        })?;
+        Ok(Self { db })
+    }
+
+    pub fn has_any_users(&self) -> Result<bool, String> {
+        self.db.with_connection(|conn| {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn bootstrap_admin(&self, username: &str, password: &str) -> Result<TeamUser, String> {
+        let username = validate_username(username)?;
+        let password_hash = hash_password(password)?;
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let existing: i64 = tx
+                .query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            if existing > 0 {
+                return Err("Admin bootstrap denied: users already exist".to_string());
+            }
+            let id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'admin', 1, 0, ?6, ?6)",
+                params![id, DEFAULT_TENANT_ID, username, username, password_hash, now],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(TeamUser {
+                id,
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                username: username.clone(),
+                display_name: username,
+                role: TeamRole::Admin,
+                enabled: true,
+                must_change_password: false,
+                created_at: now,
+                updated_at: now,
+                group_ids: Vec::new(),
+            })
+        })
+    }
+
+    /// Ensure an initial admin exists from environment startup config if the database is empty.
+    pub fn ensure_bootstrap_admin(&self, username: &str, password: &str) -> Result<Option<TeamUser>, String> {
+        if self.has_any_users()? {
+            return Ok(None);
+        }
+        self.bootstrap_admin(username, password).map(Some)
+    }
+
+    pub fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+        client_ip: Option<&str>,
+        user_agent: Option<&str>,
+        session_ttl_secs: i64,
+    ) -> Result<(TeamUser, String, String), AuthFailure> {
+        let trimmed_user = username.trim();
+        let now = now_unix_secs();
+        self.db
+            .with_connection(|conn| {
+                let total_users: i64 = conn
+                    .query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0))
+                    .map_err(|e| e.to_string())?;
+                if total_users == 0 {
+                    return Ok(Err(AuthFailure::SetupRequired));
+                }
+                if trimmed_user.is_empty() {
+                    return Ok(Err(AuthFailure::InvalidCredentials));
+                }
+
+                let row = conn
+                    .query_row(
+                        "SELECT id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password,
+                                failed_attempts, locked_until, created_at, updated_at
+                         FROM team_users WHERE username = ?1",
+                        params![trimmed_user],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, String>(5)?,
+                                row.get::<_, i64>(6)? != 0,
+                                row.get::<_, i64>(7)? != 0,
+                                row.get::<_, i64>(8)?,
+                                row.get::<_, Option<i64>>(9)?,
+                                row.get::<_, i64>(10)?,
+                                row.get::<_, i64>(11)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+
+                let Some((
+                    id,
+                    tenant_id,
+                    uname,
+                    display_name,
+                    pwd_hash,
+                    role_str,
+                    enabled,
+                    must_change_pwd,
+                    failed_attempts,
+                    locked_until,
+                    created_at,
+                    updated_at,
+                )) = row
+                else {
+                    return Ok(Err(AuthFailure::InvalidCredentials));
+                };
+
+                if !enabled {
+                    return Ok(Err(AuthFailure::Disabled));
+                }
+                if let Some(until) = locked_until {
+                    if until > now {
+                        return Ok(Err(AuthFailure::Locked { retry_after_secs: until - now }));
+                    }
+                }
+
+                let valid = verify_password_hash(password, &pwd_hash)?;
+                if !valid {
+                    let next_fails = failed_attempts + 1;
+                    if next_fails >= MAX_LOGIN_ATTEMPTS {
+                        let lock_until = now + LOGIN_LOCKOUT_SECS;
+                        conn.execute(
+                            "UPDATE team_users SET failed_attempts = 0, locked_until = ?1 WHERE id = ?2",
+                            params![lock_until, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    } else {
+                        conn.execute(
+                            "UPDATE team_users SET failed_attempts = ?1 WHERE id = ?2",
+                            params![next_fails, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    return Ok(Err(AuthFailure::InvalidCredentials));
+                }
+
+                conn.execute(
+                    "UPDATE team_users SET failed_attempts = 0, locked_until = NULL WHERE id = ?1",
+                    params![id],
+                )
+                .map_err(|e| e.to_string())?;
+
+                // Clean up expired sessions opportunistically
+                let _ = conn.execute("DELETE FROM team_sessions WHERE expires_at <= ?1", params![now]);
+
+                let raw_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+                let token_hash = hash_session_token(&raw_token);
+                let session_id = Uuid::new_v4().to_string();
+                let expires_at = now + session_ttl_secs.max(300);
+
+                conn.execute(
+                    "INSERT INTO team_sessions (token_hash, session_id, user_id, client_ip, user_agent, created_at, last_seen_at, expires_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                    params![token_hash, session_id, id, client_ip, user_agent, now, expires_at],
+                )
+                .map_err(|e| e.to_string())?;
+
+                let group_ids = load_user_group_ids_on_conn(conn, &id)?;
+                let role = TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member);
+                let user = TeamUser {
+                    id,
+                    tenant_id,
+                    username: uname,
+                    display_name,
+                    role,
+                    enabled,
+                    must_change_password: must_change_pwd,
+                    created_at,
+                    updated_at,
+                    group_ids,
+                };
+                Ok(Ok((user, raw_token, session_id)))
+            })
+            .unwrap_or_else(|e| Err(AuthFailure::Internal(e)))
+    }
+
+    pub fn create_session_for_user(
+        &self,
+        user_id: &str,
+        client_ip: Option<&str>,
+        user_agent: Option<&str>,
+        session_ttl_secs: i64,
+    ) -> Result<(String, String), String> {
+        let now = now_unix_secs();
+        let raw_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let token_hash = hash_session_token(&raw_token);
+        let session_id = Uuid::new_v4().to_string();
+        let expires_at = now + session_ttl_secs.max(300);
+        self.db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO team_sessions (token_hash, session_id, user_id, client_ip, user_agent, created_at, last_seen_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                params![token_hash, session_id, user_id, client_ip, user_agent, now, expires_at],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((raw_token, session_id))
+        })
+    }
+
+    pub fn resolve_session(
+        &self,
+        raw_token: &str,
+        idle_timeout_secs: i64,
+    ) -> Result<Option<(TeamUser, TeamSessionInfo)>, String> {
+        if raw_token.trim().is_empty() {
+            return Ok(None);
+        }
+        let token_hash = hash_session_token(raw_token);
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let row = conn
+                .query_row(
+                    "SELECT s.session_id, s.user_id, s.client_ip, s.user_agent, s.created_at, s.last_seen_at, s.expires_at,
+                            u.tenant_id, u.username, u.display_name, u.role, u.enabled, u.must_change_password, u.created_at, u.updated_at
+                     FROM team_sessions s
+                     JOIN team_users u ON u.id = s.user_id
+                     WHERE s.token_hash = ?1",
+                    params![token_hash],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, i64>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, String>(9)?,
+                            row.get::<_, String>(10)?,
+                            row.get::<_, i64>(11)? != 0,
+                            row.get::<_, i64>(12)? != 0,
+                            row.get::<_, i64>(13)?,
+                            row.get::<_, i64>(14)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            let Some((
+                session_id,
+                user_id,
+                client_ip,
+                user_agent,
+                s_created,
+                last_seen,
+                expires_at,
+                tenant_id,
+                username,
+                display_name,
+                role_str,
+                enabled,
+                must_change_password,
+                u_created,
+                u_updated,
+            )) = row
+            else {
+                return Ok(None);
+            };
+
+            let idle_expired = idle_timeout_secs > 0 && now.saturating_sub(last_seen) > idle_timeout_secs;
+            if !enabled || expires_at <= now || idle_expired {
+                let _ = conn.execute("DELETE FROM team_sessions WHERE token_hash = ?1", params![token_hash]);
+                return Ok(None);
+            }
+
+            // Throttle write amplification: update last_seen_at if >= 30s elapsed
+            let effective_last_seen = if now.saturating_sub(last_seen) >= 30 {
+                let _ = conn.execute(
+                    "UPDATE team_sessions SET last_seen_at = ?1 WHERE token_hash = ?2",
+                    params![now, token_hash],
+                );
+                now
+            } else {
+                last_seen
+            };
+
+            let group_ids = load_user_group_ids_on_conn(conn, &user_id)?;
+            let role = TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member);
+            let user = TeamUser {
+                id: user_id.clone(),
+                tenant_id,
+                username: username.clone(),
+                display_name: display_name.clone(),
+                role,
+                enabled,
+                must_change_password,
+                created_at: u_created,
+                updated_at: u_updated,
+                group_ids,
+            };
+            let session = TeamSessionInfo {
+                session_id,
+                user_id,
+                username,
+                display_name,
+                role,
+                client_ip,
+                user_agent,
+                created_at: s_created,
+                last_seen_at: effective_last_seen,
+                expires_at,
+            };
+            Ok(Some((user, session)))
+        })
+    }
+
+    pub fn revoke_session_by_token(&self, raw_token: &str) -> Result<Option<String>, String> {
+        let token_hash = hash_session_token(raw_token);
+        self.db.with_connection(|conn| {
+            let sid: Option<String> = conn
+                .query_row(
+                    "SELECT session_id FROM team_sessions WHERE token_hash = ?1",
+                    params![token_hash],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            conn.execute("DELETE FROM team_sessions WHERE token_hash = ?1", params![token_hash])
+                .map_err(|e| e.to_string())?;
+            Ok(sid)
+        })
+    }
+
+    pub fn revoke_session_by_id(&self, session_id: &str) -> Result<bool, String> {
+        self.db.with_connection(|conn| {
+            let changed = conn
+                .execute("DELETE FROM team_sessions WHERE session_id = ?1", params![session_id])
+                .map_err(|e| e.to_string())?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_active_sessions(&self) -> Result<Vec<TeamSessionInfo>, String> {
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let _ = conn.execute("DELETE FROM team_sessions WHERE expires_at <= ?1", params![now]);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT s.session_id, s.user_id, u.username, u.display_name, u.role,
+                            s.client_ip, s.user_agent, s.created_at, s.last_seen_at, s.expires_at
+                     FROM team_sessions s
+                     JOIN team_users u ON u.id = s.user_id
+                     ORDER BY s.last_seen_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let role_str: String = row.get(4)?;
+                    Ok(TeamSessionInfo {
+                        session_id: row.get(0)?,
+                        user_id: row.get(1)?,
+                        username: row.get(2)?,
+                        display_name: row.get(3)?,
+                        role: TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member),
+                        client_ip: row.get(5)?,
+                        user_agent: row.get(6)?,
+                        created_at: row.get(7)?,
+                        last_seen_at: row.get(8)?,
+                        expires_at: row.get(9)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn change_own_password(
+        &self,
+        user_id: &str,
+        old_password: &str,
+        new_password: &str,
+        keep_session_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let new_hash = hash_password(new_password)?;
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let current_hash: Option<String> = conn
+                .query_row("SELECT password_hash FROM team_users WHERE id = ?1", params![user_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(current_hash) = current_hash else {
+                return Err("User not found".to_string());
+            };
+            if !verify_password_hash(old_password, &current_hash)? {
+                return Err("Incorrect current password".to_string());
+            }
+            conn.execute(
+                "UPDATE team_users SET password_hash = ?1, must_change_password = 0, updated_at = ?2 WHERE id = ?3",
+                params![new_hash, now, user_id],
+            )
+            .map_err(|e| e.to_string())?;
+            revoke_user_sessions_on_conn(conn, user_id, keep_session_id)
+        })
+    }
+
+    pub fn admin_reset_password(
+        &self,
+        user_id: &str,
+        new_password: &str,
+        must_change_password: bool,
+    ) -> Result<Vec<String>, String> {
+        let new_hash = hash_password(new_password)?;
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let updated = conn
+                .execute(
+                    "UPDATE team_users
+                     SET password_hash = ?1, must_change_password = ?2, failed_attempts = 0, locked_until = NULL, updated_at = ?3
+                     WHERE id = ?4",
+                    params![new_hash, i64::from(must_change_password), now, user_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if updated == 0 {
+                return Err("User not found".to_string());
+            }
+            revoke_user_sessions_on_conn(conn, user_id, None)
+        })
+    }
+
+    pub fn list_users(&self) -> Result<Vec<TeamUser>, String> {
+        self.db.with_connection(|conn| {
+            let mut memberships: HashMap<String, Vec<String>> = HashMap::new();
+            {
+                let mut m_stmt = conn
+                    .prepare("SELECT user_id, group_id FROM team_group_members ORDER BY group_id")
+                    .map_err(|e| e.to_string())?;
+                let m_rows = m_stmt
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for pair in m_rows {
+                    let (uid, gid) = pair.map_err(|e| e.to_string())?;
+                    memberships.entry(uid).or_default().push(gid);
+                }
+            }
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, tenant_id, username, display_name, role, enabled, must_change_password, created_at, updated_at
+                     FROM team_users ORDER BY created_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    let role_str: String = row.get(4)?;
+                    Ok(TeamUser {
+                        group_ids: memberships.remove(&id).unwrap_or_default(),
+                        id,
+                        tenant_id: row.get(1)?,
+                        username: row.get(2)?,
+                        display_name: row.get(3)?,
+                        role: TeamRole::from_str_name(&role_str).unwrap_or(TeamRole::Member),
+                        enabled: row.get::<_, i64>(5)? != 0,
+                        must_change_password: row.get::<_, i64>(6)? != 0,
+                        created_at: row.get(7)?,
+                        updated_at: row.get(8)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn create_user(&self, input: CreateTeamUserInput) -> Result<TeamUser, String> {
+        let username = validate_username(&input.username)?;
+        let display_name = input
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&username)
+            .to_string();
+        let password_hash = hash_password(&input.password)?;
+        let now = now_unix_secs();
+        let id = Uuid::new_v4().to_string();
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let exists: Option<String> = tx
+                .query_row("SELECT id FROM team_users WHERE username = ?1", params![username], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if exists.is_some() {
+                return Err(format!("Username '{username}' already exists"));
+            }
+            tx.execute(
+                "INSERT INTO team_users (id, tenant_id, username, display_name, password_hash, role, enabled, must_change_password, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    id,
+                    DEFAULT_TENANT_ID,
+                    username,
+                    display_name,
+                    password_hash,
+                    input.role.as_str(),
+                    i64::from(input.enabled),
+                    i64::from(input.must_change_password),
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            for gid in &input.group_ids {
+                tx.execute(
+                    "INSERT OR IGNORE INTO team_group_members (group_id, user_id, added_at) VALUES (?1, ?2, ?3)",
+                    params![gid, id, now],
+                )
+                .map_err(|e| format!("Invalid group '{gid}': {e}"))?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            let group_ids = load_user_group_ids_on_conn(conn, &id)?;
+            Ok(TeamUser {
+                id,
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                username,
+                display_name,
+                role: input.role,
+                enabled: input.enabled,
+                must_change_password: input.must_change_password,
+                created_at: now,
+                updated_at: now,
+                group_ids,
+            })
+        })
+    }
+
+    pub fn update_user(&self, user_id: &str, input: UpdateTeamUserInput) -> Result<(TeamUser, Vec<String>), String> {
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let current = tx
+                .query_row(
+                    "SELECT tenant_id, username, display_name, role, enabled, must_change_password, created_at
+                     FROM team_users WHERE id = ?1",
+                    params![user_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)? != 0,
+                            row.get::<_, i64>(5)? != 0,
+                            row.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "User not found".to_string())?;
+
+            let cur_role = TeamRole::from_str_name(&current.3).unwrap_or(TeamRole::Member);
+            let next_role = input.role.unwrap_or(cur_role);
+            let next_enabled = input.enabled.unwrap_or(current.4);
+            let next_display = input
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&current.2)
+                .to_string();
+            let next_must_change = input.must_change_password.unwrap_or(current.5);
+
+            // Prevent locking out the last active administrator
+            if cur_role == TeamRole::Admin && current.4 && (next_role != TeamRole::Admin || !next_enabled) {
+                let other_admins: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(1) FROM team_users WHERE role = 'admin' AND enabled = 1 AND id != ?1",
+                        params![user_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if other_admins == 0 {
+                    return Err("Cannot disable or demote the last active administrator".to_string());
+                }
+            }
+
+            tx.execute(
+                "UPDATE team_users
+                 SET display_name = ?1, role = ?2, enabled = ?3, must_change_password = ?4, updated_at = ?5
+                 WHERE id = ?6",
+                params![
+                    next_display,
+                    next_role.as_str(),
+                    i64::from(next_enabled),
+                    i64::from(next_must_change),
+                    now,
+                    user_id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let Some(ref group_ids) = input.group_ids {
+                tx.execute("DELETE FROM team_group_members WHERE user_id = ?1", params![user_id])
+                    .map_err(|e| e.to_string())?;
+                for gid in group_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO team_group_members (group_id, user_id, added_at) VALUES (?1, ?2, ?3)",
+                        params![gid, user_id, now],
+                    )
+                    .map_err(|e| format!("Invalid group '{gid}': {e}"))?;
+                }
+            }
+
+            let revoked = if !next_enabled || next_role != cur_role {
+                revoke_user_sessions_on_tx(&tx, user_id, None)?
+            } else {
+                Vec::new()
+            };
+
+            tx.commit().map_err(|e| e.to_string())?;
+            let group_ids = load_user_group_ids_on_conn(conn, user_id)?;
+            Ok((
+                TeamUser {
+                    id: user_id.to_string(),
+                    tenant_id: current.0,
+                    username: current.1,
+                    display_name: next_display,
+                    role: next_role,
+                    enabled: next_enabled,
+                    must_change_password: next_must_change,
+                    created_at: current.6,
+                    updated_at: now,
+                    group_ids,
+                },
+                revoked,
+            ))
+        })
+    }
+
+    pub fn delete_user(&self, user_id: &str) -> Result<Vec<String>, String> {
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let row = tx
+                .query_row("SELECT role, enabled FROM team_users WHERE id = ?1", params![user_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                })
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "User not found".to_string())?;
+            if row.0 == "admin" && row.1 {
+                let other_admins: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(1) FROM team_users WHERE role = 'admin' AND enabled = 1 AND id != ?1",
+                        params![user_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if other_admins == 0 {
+                    return Err("Cannot delete the last active administrator".to_string());
+                }
+            }
+            let revoked = revoke_user_sessions_on_tx(&tx, user_id, None)?;
+            tx.execute(
+                "DELETE FROM team_connection_grants WHERE subject_type = 'user' AND subject_id = ?1",
+                params![user_id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM team_users WHERE id = ?1", params![user_id])
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(revoked)
+        })
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<TeamGroup>, String> {
+        self.db.with_connection(|conn| {
+            let mut members_map: HashMap<String, Vec<String>> = HashMap::new();
+            {
+                let mut m_stmt = conn
+                    .prepare("SELECT group_id, user_id FROM team_group_members ORDER BY added_at ASC")
+                    .map_err(|e| e.to_string())?;
+                let rows = m_stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for pair in rows {
+                    let (gid, uid) = pair.map_err(|e| e.to_string())?;
+                    members_map.entry(gid).or_default().push(uid);
+                }
+            }
+            let mut stmt = conn
+                .prepare("SELECT id, tenant_id, name, description, created_at, updated_at FROM team_groups ORDER BY name ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let id: String = row.get(0)?;
+                    Ok(TeamGroup {
+                        member_user_ids: members_map.remove(&id).unwrap_or_default(),
+                        id,
+                        tenant_id: row.get(1)?,
+                        name: row.get(2)?,
+                        description: row.get(3)?,
+                        created_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn create_group(&self, input: SaveTeamGroupInput) -> Result<TeamGroup, String> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() || name.len() > 64 {
+            return Err("Group name must be between 1 and 64 characters".to_string());
+        }
+        let now = now_unix_secs();
+        let id = Uuid::new_v4().to_string();
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO team_groups (id, tenant_id, name, description, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, DEFAULT_TENANT_ID, name, input.description.trim(), now],
+            )
+            .map_err(|e| format!("Failed to create group: {e}"))?;
+            let mut dedup_members = Vec::new();
+            for uid in &input.member_user_ids {
+                if !dedup_members.contains(uid) {
+                    tx.execute(
+                        "INSERT INTO team_group_members (group_id, user_id, added_at) VALUES (?1, ?2, ?3)",
+                        params![id, uid, now],
+                    )
+                    .map_err(|e| format!("Invalid user '{uid}': {e}"))?;
+                    dedup_members.push(uid.clone());
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(TeamGroup {
+                id,
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                name,
+                description: input.description.trim().to_string(),
+                member_user_ids: dedup_members,
+                created_at: now,
+                updated_at: now,
+            })
+        })
+    }
+
+    pub fn update_group(&self, group_id: &str, input: SaveTeamGroupInput) -> Result<TeamGroup, String> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() || name.len() > 64 {
+            return Err("Group name must be between 1 and 64 characters".to_string());
+        }
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            let created_at: i64 = tx
+                .query_row("SELECT created_at FROM team_groups WHERE id = ?1", params![group_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Group not found".to_string())?;
+            tx.execute(
+                "UPDATE team_groups SET name = ?1, description = ?2, updated_at = ?3 WHERE id = ?4",
+                params![name, input.description.trim(), now, group_id],
+            )
+            .map_err(|e| format!("Failed to update group: {e}"))?;
+            tx.execute("DELETE FROM team_group_members WHERE group_id = ?1", params![group_id])
+                .map_err(|e| e.to_string())?;
+            let mut dedup_members = Vec::new();
+            for uid in &input.member_user_ids {
+                if !dedup_members.contains(uid) {
+                    tx.execute(
+                        "INSERT INTO team_group_members (group_id, user_id, added_at) VALUES (?1, ?2, ?3)",
+                        params![group_id, uid, now],
+                    )
+                    .map_err(|e| format!("Invalid user '{uid}': {e}"))?;
+                    dedup_members.push(uid.clone());
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(TeamGroup {
+                id: group_id.to_string(),
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                name,
+                description: input.description.trim().to_string(),
+                member_user_ids: dedup_members,
+                created_at,
+                updated_at: now,
+            })
+        })
+    }
+
+    pub fn delete_group(&self, group_id: &str) -> Result<(), String> {
+        self.db.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM team_connection_grants WHERE subject_type = 'group' AND subject_id = ?1",
+                params![group_id],
+            )
+            .map_err(|e| e.to_string())?;
+            let deleted = tx
+                .execute("DELETE FROM team_groups WHERE id = ?1", params![group_id])
+                .map_err(|e| e.to_string())?;
+            if deleted == 0 {
+                return Err("Group not found".to_string());
+            }
+            tx.commit().map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn list_grants(&self, connection_id: Option<&str>) -> Result<Vec<ConnectionGrant>, String> {
+        self.db.with_connection(|conn| {
+            let sql = if connection_id.is_some() {
+                "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+                 FROM team_connection_grants WHERE connection_id = ?1 ORDER BY updated_at DESC"
+            } else {
+                "SELECT id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                        can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at
+                 FROM team_connection_grants ORDER BY updated_at DESC"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ConnectionGrant> {
+                let st_raw: String = row.get(3)?;
+                let scope_raw: String = row.get(5)?;
+                let (all_databases, databases) = decode_db_scope(&scope_raw);
+                Ok(ConnectionGrant {
+                    id: row.get(0)?,
+                    tenant_id: row.get(1)?,
+                    connection_id: row.get(2)?,
+                    subject_type: GrantSubjectType::from_str_name(&st_raw).unwrap_or(GrantSubjectType::User),
+                    subject_id: row.get(4)?,
+                    all_databases,
+                    databases,
+                    perms: PermSet {
+                        can_query: row.get::<_, i64>(6)? != 0,
+                        can_dml: row.get::<_, i64>(7)? != 0,
+                        can_ddl: row.get::<_, i64>(8)? != 0,
+                        can_export: row.get::<_, i64>(9)? != 0,
+                        can_admin: row.get::<_, i64>(10)? != 0,
+                    },
+                    created_by: row.get(11)?,
+                    created_at: row.get(12)?,
+                    updated_at: row.get(13)?,
+                })
+            };
+            let mut out = Vec::new();
+            if let Some(cid) = connection_id {
+                let rows = stmt.query_map(params![cid], map_row).map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            } else {
+                let rows = stmt.query_map([], map_row).map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn upsert_grant(
+        &self,
+        input: SaveConnectionGrantInput,
+        actor_username: &str,
+    ) -> Result<ConnectionGrant, String> {
+        let cid = input.connection_id.trim();
+        let sid = input.subject_id.trim();
+        if cid.is_empty() || sid.is_empty() {
+            return Err("connection_id and subject_id are required".to_string());
+        }
+        if !input.perms.any() {
+            return Err("At least one operation permission must be granted".to_string());
+        }
+        let scope_json = encode_db_scope(input.all_databases, &input.databases);
+        let (all_databases, databases) = decode_db_scope(&scope_json);
+        if !all_databases && databases.is_empty() {
+            return Err("Select either all databases ('*') or at least one database name".to_string());
+        }
+        let now = now_unix_secs();
+        self.db.with_connection(|conn| {
+            let existing: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT id, created_at FROM team_connection_grants
+                     WHERE connection_id = ?1 AND subject_type = ?2 AND subject_id = ?3",
+                    params![cid, input.subject_type.as_str(), sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+
+            let (id, created_at) = match existing {
+                Some((existing_id, created)) => {
+                    conn.execute(
+                        "UPDATE team_connection_grants
+                         SET db_scope_json = ?1, can_query = ?2, can_dml = ?3, can_ddl = ?4, can_export = ?5,
+                             can_admin = ?6, updated_at = ?7
+                         WHERE id = ?8",
+                        params![
+                            scope_json,
+                            i64::from(input.perms.can_query),
+                            i64::from(input.perms.can_dml),
+                            i64::from(input.perms.can_ddl),
+                            i64::from(input.perms.can_export),
+                            i64::from(input.perms.can_admin),
+                            now,
+                            existing_id
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (existing_id, created)
+                }
+                None => {
+                    let new_id = input
+                        .id
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    conn.execute(
+                        "INSERT INTO team_connection_grants
+                         (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
+                          can_query, can_dml, can_ddl, can_export, can_admin, created_by, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                        params![
+                            new_id,
+                            DEFAULT_TENANT_ID,
+                            cid,
+                            input.subject_type.as_str(),
+                            sid,
+                            scope_json,
+                            i64::from(input.perms.can_query),
+                            i64::from(input.perms.can_dml),
+                            i64::from(input.perms.can_ddl),
+                            i64::from(input.perms.can_export),
+                            i64::from(input.perms.can_admin),
+                            actor_username,
+                            now
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    (new_id, now)
+                }
+            };
+
+            Ok(ConnectionGrant {
+                id,
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                connection_id: cid.to_string(),
+                subject_type: input.subject_type,
+                subject_id: sid.to_string(),
+                all_databases,
+                databases,
+                perms: input.perms,
+                created_by: actor_username.to_string(),
+                created_at,
+                updated_at: now,
+            })
+        })
+    }
+
+    pub fn delete_grant(&self, grant_id: &str) -> Result<bool, String> {
+        self.db.with_connection(|conn| {
+            let deleted = conn
+                .execute("DELETE FROM team_connection_grants WHERE id = ?1", params![grant_id])
+                .map_err(|e| e.to_string())?;
+            Ok(deleted > 0)
+        })
+    }
+
+    /// Resolve effective permissions for `(user_id, role)` on one connection by unioning direct user grants
+    /// and all grants assigned to groups the user belongs to.
+    pub fn effective_access(
+        &self,
+        user_id: &str,
+        role: TeamRole,
+        connection_id: &str,
+    ) -> Result<EffectiveConnectionAccess, String> {
+        if role == TeamRole::Admin {
+            return Ok(EffectiveConnectionAccess::full_admin(connection_id));
+        }
+        if !role.can_access_databases() {
+            return Ok(EffectiveConnectionAccess::denied(connection_id));
+        }
+        self.db.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
+                     FROM team_connection_grants
+                     WHERE connection_id = ?1
+                       AND ((subject_type = 'user' AND subject_id = ?2)
+                            OR (subject_type = 'group' AND subject_id IN (
+                                SELECT group_id FROM team_group_members WHERE user_id = ?2
+                            )))",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![connection_id, user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PermSet {
+                            can_query: row.get::<_, i64>(1)? != 0,
+                            can_dml: row.get::<_, i64>(2)? != 0,
+                            can_ddl: row.get::<_, i64>(3)? != 0,
+                            can_export: row.get::<_, i64>(4)? != 0,
+                            can_admin: row.get::<_, i64>(5)? != 0,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+
+            let mut any_row = false;
+            let mut all_databases = false;
+            let mut db_set = BTreeSet::new();
+            let mut perms = PermSet::none();
+
+            for row in rows {
+                let (scope_raw, p) = row.map_err(|e| e.to_string())?;
+                if !p.any() {
+                    continue;
+                }
+                any_row = true;
+                perms.merge(p);
+                let (is_all, dbs) = decode_db_scope(&scope_raw);
+                if is_all {
+                    all_databases = true;
+                } else {
+                    for db in dbs {
+                        db_set.insert(db);
+                    }
+                }
+            }
+
+            if !any_row {
+                return Ok(EffectiveConnectionAccess::denied(connection_id));
+            }
+            let databases: Vec<String> = if all_databases { Vec::new() } else { db_set.into_iter().collect() };
+            if !all_databases && databases.is_empty() {
+                return Ok(EffectiveConnectionAccess::denied(connection_id));
+            }
+            Ok(EffectiveConnectionAccess {
+                connection_id: connection_id.to_string(),
+                allowed: true,
+                all_databases,
+                databases,
+                perms,
+            })
+        })
+    }
+
+    /// Resolve effective access map for all granted connections of a non-admin user.
+    pub fn effective_access_map(
+        &self,
+        user_id: &str,
+        role: TeamRole,
+    ) -> Result<HashMap<String, EffectiveConnectionAccess>, String> {
+        if !role.can_access_databases() || role == TeamRole::Admin {
+            return Ok(HashMap::new());
+        }
+        self.db.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT connection_id, db_scope_json, can_query, can_dml, can_ddl, can_export, can_admin
+                     FROM team_connection_grants
+                     WHERE (subject_type = 'user' AND subject_id = ?1)
+                        OR (subject_type = 'group' AND subject_id IN (
+                            SELECT group_id FROM team_group_members WHERE user_id = ?1
+                        ))",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        PermSet {
+                            can_query: row.get::<_, i64>(2)? != 0,
+                            can_dml: row.get::<_, i64>(3)? != 0,
+                            can_ddl: row.get::<_, i64>(4)? != 0,
+                            can_export: row.get::<_, i64>(5)? != 0,
+                            can_admin: row.get::<_, i64>(6)? != 0,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+
+            let mut acc: HashMap<String, (bool, BTreeSet<String>, PermSet)> = HashMap::new();
+            for row in rows {
+                let (cid, scope_raw, p) = row.map_err(|e| e.to_string())?;
+                if !p.any() {
+                    continue;
+                }
+                let entry = acc.entry(cid).or_insert_with(|| (false, BTreeSet::new(), PermSet::none()));
+                entry.2.merge(p);
+                let (is_all, dbs) = decode_db_scope(&scope_raw);
+                if is_all {
+                    entry.0 = true;
+                } else {
+                    for db in dbs {
+                        entry.1.insert(db);
+                    }
+                }
+            }
+
+            let mut result = HashMap::new();
+            for (cid, (all_databases, db_set, perms)) in acc {
+                if !all_databases && db_set.is_empty() {
+                    continue;
+                }
+                result.insert(
+                    cid.clone(),
+                    EffectiveConnectionAccess {
+                        connection_id: cid,
+                        allowed: true,
+                        all_databases,
+                        databases: if all_databases { Vec::new() } else { db_set.into_iter().collect() },
+                        perms,
+                    },
+                );
+            }
+            Ok(result)
+        })
+    }
+}
+
+fn load_user_group_ids_on_conn(conn: &rusqlite::Connection, user_id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT group_id FROM team_group_members WHERE user_id = ?1 ORDER BY group_id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![user_id], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn revoke_user_sessions_on_conn(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    keep_session_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut revoked = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT session_id FROM team_sessions WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let sid = r.map_err(|e| e.to_string())?;
+            if keep_session_id != Some(sid.as_str()) {
+                revoked.push(sid);
+            }
+        }
+    }
+    if let Some(keep) = keep_session_id {
+        conn.execute(
+            "DELETE FROM team_sessions WHERE user_id = ?1 AND session_id != ?2",
+            params![user_id, keep],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute("DELETE FROM team_sessions WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(revoked)
+}
+
+fn revoke_user_sessions_on_tx(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: &str,
+    keep_session_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut revoked = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT session_id FROM team_sessions WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            let sid = r.map_err(|e| e.to_string())?;
+            if keep_session_id != Some(sid.as_str()) {
+                revoked.push(sid);
+            }
+        }
+    }
+    if let Some(keep) = keep_session_id {
+        tx.execute(
+            "DELETE FROM team_sessions WHERE user_id = ?1 AND session_id != ?2",
+            params![user_id, keep],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        tx.execute("DELETE FROM team_sessions WHERE user_id = ?1", params![user_id])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(revoked)
+}

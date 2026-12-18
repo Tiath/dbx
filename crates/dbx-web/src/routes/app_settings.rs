@@ -255,7 +255,7 @@ pub struct WebCapabilities {
 }
 
 pub async fn load_web_capabilities(State(state): State<Arc<WebState>>) -> Json<WebCapabilities> {
-    Json(WebCapabilities { password_viewer_enabled: state.password_viewer_enabled })
+    Json(WebCapabilities { password_viewer_enabled: state.effective_password_viewer_enabled() })
 }
 
 pub async fn load_web_mcp_http_status(State(state): State<Arc<WebState>>) -> impl IntoResponse {

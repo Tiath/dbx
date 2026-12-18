@@ -357,6 +357,18 @@ pub async fn start_dump(
     Json(body): Json<DumpWrapper>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let mut request = body.request;
+    if let Some(team) = state.app.team_runtime() {
+        let cfg = dbx_core::team::lookup_connection_config(&state.app, &request.connection_id).await;
+        team.authorize_and_record_export(
+            &request.connection_id,
+            cfg.as_ref(),
+            Some(&request.database),
+            "EXPORT:MONGO_DUMP",
+            &format!("MONGO DUMP database={}", request.database),
+        )
+        .map_err(AppError::forbidden)?;
+        team.claim_handle("export", &request.task_id);
+    }
     if request.format != MongoDumpFormat::Archive {
         return Err(AppError::from("Web database exports use MongoDB archive format".to_string()));
     }

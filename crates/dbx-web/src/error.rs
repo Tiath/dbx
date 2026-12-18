@@ -30,6 +30,10 @@ impl AppError {
         Self::with_status(msg.into(), StatusCode::CONFLICT)
     }
 
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self::with_status(msg.into(), StatusCode::UNAUTHORIZED)
+    }
+
     pub fn forbidden(msg: impl Into<String>) -> Self {
         Self::with_status(msg.into(), StatusCode::FORBIDDEN)
     }

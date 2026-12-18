@@ -1,0 +1,32 @@
+pub mod audit;
+pub mod classifier;
+pub mod iam;
+pub mod principal;
+pub mod runtime;
+
+#[cfg(test)]
+mod tests;
+
+pub use audit::{
+    anonymous_principal, AuditCategory, AuditChainVerifyResult, AuditDecision, AuditEvent, AuditFinishInput,
+    AuditQueryFilter, AuditQueryPage, AuditStartInput, AuditStatus, AuditTicket, TeamAuditStore,
+};
+pub use classifier::{
+    classify_mongo_aggregate, classify_mongo_run_command, classify_redis_command, classify_sql,
+    redact_sensitive_statement, ClassifiedOperation,
+};
+pub use iam::{
+    AuthFailure, ConnectionGrant, CreateTeamUserInput, EffectiveConnectionAccess, GrantSubjectType,
+    SaveConnectionGrantInput, SaveTeamGroupInput, TeamGroup, TeamIamStore, TeamSessionInfo, TeamUser,
+    UpdateTeamUserInput,
+};
+pub use principal::{
+    current_principal, inherit_current_principal, is_sql_audit_active, with_principal, with_sql_audit_active,
+    with_system_principal, OperationPerm, PermSet, Principal, TeamRole,
+};
+pub use runtime::{
+    base_connection_id, lookup_connection_config, team_begin_mongo, team_begin_mongo_aggregate,
+    team_begin_mongo_run_command, team_begin_redis, team_begin_sql, team_begin_sql_batch,
+    team_check_sql_permission_only, team_finish_batch_tickets, team_finish_ok, team_finish_result, TeamRuntime,
+    TeamRuntimeConfig,
+};

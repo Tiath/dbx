@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import PasswordInput from "@/components/ui/PasswordInput.vue";
-import { Lock, Loader2, ShieldCheck, ShieldQuestion } from "@lucide/vue";
+import { Lock, Loader2, ShieldCheck, ShieldQuestion, User } from "@lucide/vue";
 import AppLogo from "@/components/icons/AppLogo.vue";
 import { apiUrl } from "@/lib/common/webPath";
 import { translateBackendError } from "@/i18n/backend-errors";
@@ -12,13 +12,24 @@ import { translateBackendError } from "@/i18n/backend-errors";
 const props = withDefaults(
   defineProps<{
     setupMode?: boolean;
+    teamMode?: boolean;
   }>(),
-  { setupMode: false },
+  { setupMode: false, teamMode: false },
 );
 
 const emit = defineEmits<{ authenticated: [] }>();
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const isZh = computed(() => String(locale.value).toLowerCase().startsWith("zh"));
 
+const username = ref(props.setupMode && props.teamMode ? "admin" : "");
+watch(
+  () => [props.setupMode, props.teamMode] as const,
+  ([setup, team]) => {
+    if (setup && team && !username.value.trim()) {
+      username.value = "admin";
+    }
+  },
+);
 const password = ref("");
 const confirmPassword = ref("");
 const captchaCode = ref("");
@@ -83,6 +94,10 @@ async function refreshCaptcha() {
 }
 
 async function submit() {
+  if (props.teamMode && !username.value.trim()) {
+    error.value = isZh.value ? "请输入账号用户名" : "Please enter your username";
+    return;
+  }
   if (props.setupMode && password.value !== confirmPassword.value) {
     error.value = t("auth.passwordMismatch");
     return;
@@ -97,7 +112,12 @@ async function submit() {
   error.value = "";
   try {
     const url = apiUrl(props.setupMode ? "/api/auth/setup" : "/api/auth/login");
-    const payload = props.setupMode ? { password: password.value } : captchaRequired.value ? { password: password.value, captcha_id: captchaId.value, captcha_code: captchaCode.value } : { password: password.value };
+    const trimmedUser = props.teamMode ? username.value.trim() : undefined;
+    const payload = props.setupMode
+      ? { ...(trimmedUser ? { username: trimmedUser } : {}), password: password.value }
+      : captchaRequired.value
+        ? { ...(trimmedUser ? { username: trimmedUser } : {}), password: password.value, captcha_id: captchaId.value, captcha_code: captchaCode.value }
+        : { ...(trimmedUser ? { username: trimmedUser } : {}), password: password.value };
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -130,7 +150,7 @@ onMounted(() => {
         <div class="text-center">
           <h1 class="text-2xl font-bold tracking-tight">DBX</h1>
           <p class="text-sm text-muted-foreground mt-1">
-            {{ setupMode ? t("auth.setupDescription") : t("auth.loginDescription") }}
+            {{ teamMode ? (setupMode ? (isZh ? "初始化团队管理员账号" : "Initialize Team Administrator") : isZh ? "使用团队内置账号登录" : "Sign in with your team account") : setupMode ? t("auth.setupDescription") : t("auth.loginDescription") }}
           </p>
         </div>
       </div>
@@ -138,11 +158,15 @@ onMounted(() => {
       <form class="space-y-4" @submit.prevent="submit" autocomplete="off">
         <div v-if="setupMode" class="flex items-center justify-center gap-2 text-sm text-muted-foreground">
           <ShieldCheck class="w-4 h-4" />
-          <span>{{ t("auth.setupTitle") }}</span>
+          <span>{{ teamMode ? (isZh ? "创建初始管理员" : "Create Initial Admin") : t("auth.setupTitle") }}</span>
+        </div>
+        <div v-if="teamMode" class="relative">
+          <User class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+          <Input v-model="username" :placeholder="setupMode ? (isZh ? '管理员用户名 (如 admin)' : 'Admin username (e.g. admin)') : isZh ? '请输入用户名' : 'Enter username'" class="pl-10 h-11" autocomplete="username" data-testid="username-input" autofocus />
         </div>
         <div class="relative">
           <Lock class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-          <PasswordInput v-model="password" :placeholder="setupMode ? t('auth.newPassword') : t('auth.enterPassword')" inputClass="pl-10 h-11" autocomplete="off" autofocus />
+          <PasswordInput v-model="password" :placeholder="setupMode ? t('auth.newPassword') : t('auth.enterPassword')" inputClass="pl-10 h-11" autocomplete="off" :autofocus="!teamMode" />
         </div>
         <div v-if="setupMode" class="relative">
           <Lock class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
@@ -167,7 +191,7 @@ onMounted(() => {
           </button>
         </div>
         <p v-if="error" class="text-sm text-destructive text-center">{{ error }}</p>
-        <Button type="submit" class="w-full h-11 text-sm font-medium" :disabled="loading || !password || (setupMode && !confirmPassword) || (!setupMode && captchaRequired && !captchaCode)">
+        <Button type="submit" class="w-full h-11 text-sm font-medium" :disabled="loading || (teamMode && !username.trim()) || !password || (setupMode && !confirmPassword) || (!setupMode && captchaRequired && !captchaCode)">
           <Loader2 v-if="loading" class="w-4 h-4 animate-spin mr-2" />
           {{ loading ? t("auth.processing") : setupMode ? t("auth.setPassword") : t("auth.login") }}
         </Button>

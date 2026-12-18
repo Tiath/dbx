@@ -158,7 +158,8 @@ fn mysql_database_list_timeout(config: Option<&ConnectionConfig>) -> Duration {
 }
 
 pub async fn list_databases_core(state: &AppState, connection_id: &str) -> Result<Vec<db::DatabaseInfo>, String> {
-    retry_metadata_connection(state, connection_id, None, || list_databases_once(state, connection_id)).await
+    let list = retry_metadata_connection(state, connection_id, None, || list_databases_once(state, connection_id)).await?;
+    filter_team_databases(state, connection_id, list)
 }
 
 /// Lists XuguDB tablespaces and their physical data files for the selected
@@ -201,7 +202,27 @@ pub async fn list_database_metadata_core(
     state: &AppState,
     connection_id: &str,
 ) -> Result<Vec<db::DatabaseInfo>, String> {
-    retry_metadata_connection(state, connection_id, None, || list_database_metadata_once(state, connection_id)).await
+    let list =
+        retry_metadata_connection(state, connection_id, None, || list_database_metadata_once(state, connection_id))
+            .await?;
+    filter_team_databases(state, connection_id, list)
+}
+
+fn filter_team_databases(
+    state: &AppState,
+    connection_id: &str,
+    mut list: Vec<db::DatabaseInfo>,
+) -> Result<Vec<db::DatabaseInfo>, String> {
+    if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
+        if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
+            let base_id = crate::team::base_connection_id(connection_id);
+            let access = team.iam.effective_access(&principal.user_id, principal.role, base_id)?;
+            if !access.all_databases {
+                list.retain(|item| access.allows_listed_database(&item.name));
+            }
+        }
+    }
+    Ok(list)
 }
 
 pub async fn list_database_storage_core(
