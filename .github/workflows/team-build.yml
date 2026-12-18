@@ -109,10 +109,10 @@ jobs:
           cache-on-failure: false
 
       - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
-        run: mold -run cargo test --locked -p dbx-core --lib team::
+        run: "mold -run cargo test --locked -p dbx-core --lib team::"
 
       - name: Run dbx-web team auth, route gate & role boundary integration tests
-        run: mold -run cargo test --locked -p dbx-web --bin dbx-web team::
+        run: "mold -run cargo test --locked -p dbx-web --bin dbx-web team::"
 
       - name: Compile dbx-web release binary
         run: >-
