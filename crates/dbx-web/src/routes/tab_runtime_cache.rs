@@ -123,7 +123,10 @@ pub async fn prune_tab_runtime_cache(
 ) -> Result<Json<dbx_core::storage::TabRuntimeCachePruneResult>, AppError> {
     if state.is_team_mode() && !dbx_core::team::current_principal().is_some_and(|p| p.role.is_admin()) {
         return Ok(Json(dbx_core::storage::TabRuntimeCachePruneResult {
-            removed_keys: Vec::new(),
+            deleted_entries: 0,
+            deleted_bytes: 0,
+            orphan_deletions: 0,
+            remaining_entries: 0,
             remaining_bytes: 0,
         }));
     }
