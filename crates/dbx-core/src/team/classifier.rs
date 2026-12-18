@@ -476,7 +476,7 @@ pub fn redact_sensitive_statement(statement: &str) -> String {
 
     let sql_re = SQL_SECRET_RE.get_or_init(|| {
         regex::Regex::new(
-            r#"(?i)\b(IDENTIFIED\s+BY(?:\s+PASSWORD)?|PASSWORD\s*=?\s*|SECRET_ACCESS_KEY\s*=?\s*|AWS_SECRET_KEY\s*=?\s*|ACCESS_KEY_SECRET\s*=?\s*)('(?:''|[^'])*'|"(?:""|[^"])*")"#
+            r#"(?i)\b(IDENTIFIED\s+BY(?:\s+PASSWORD)?\s+|PASSWORD\s*=?\s*|SECRET_ACCESS_KEY\s*=?\s*|AWS_SECRET_KEY\s*=?\s*|ACCESS_KEY_SECRET\s*=?\s*)('(?:''|[^'])*'|"(?:""|[^"])*")"#
         )
         .expect("valid sql secret regex")
     });
@@ -491,10 +491,10 @@ pub fn redact_sensitive_statement(statement: &str) -> String {
             .expect("valid mongo pwd regex")
     });
 
-    let out = sql_re.replace_all(statement, "$1'***'");
-    let out = redis_auth_re.replace_all(&out, "$1 ***");
-    let out = redis_cfg_re.replace_all(&out, "$1***");
-    let out = mongo_pwd_re.replace_all(&out, "$1\"***\"");
+    let out = sql_re.replace_all(statement, "${1}'***'");
+    let out = redis_auth_re.replace_all(&out, "${1} ***");
+    let out = redis_cfg_re.replace_all(&out, "${1}***");
+    let out = mongo_pwd_re.replace_all(&out, "${1}\"***\"");
     out.into_owned()
 }
 

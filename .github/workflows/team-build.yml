@@ -198,9 +198,9 @@ jobs:
           fi
           echo "$out"
 
-      - name: Compile dbx-web release binary
+      - name: Compile dbx-web server binary
         run: |
-          if ! out="$(mold -run cargo build --locked --release --config 'profile.release.lto="thin"' --config 'profile.release.codegen-units=16' -p dbx-web 2>&1)"; then
+          if ! out="$(mold -run cargo build --locked -p dbx-web 2>&1)"; then
             msg="${out: -3500}"
             msg="${msg//'%'/'%25'}"
             msg="${msg//$'\r'/''}"
@@ -221,7 +221,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: team-dbx-web-linux-amd64
-          path: target/release/dbx-web
+          path: target/debug/dbx-web
           if-no-files-found: error
           retention-days: 3
 
