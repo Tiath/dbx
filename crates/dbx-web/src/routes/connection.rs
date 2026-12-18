@@ -568,10 +568,7 @@ pub async fn connect_db_with_info(
                     .effective_access(&principal.user_id, principal.role, &stored.id)
                     .map_err(AppError::internal)?;
                 if !access.all_databases
-                    && !stored
-                        .database
-                        .as_deref()
-                        .is_some_and(|cur| access.allows_listed_database(cur))
+                    && !stored.database.as_deref().is_some_and(|cur| access.allows_listed_database(cur))
                 {
                     stored.database = access.databases.first().cloned();
                 }
@@ -1390,10 +1387,7 @@ pub async fn load_connections(
                                 config.read_only = true;
                             }
                             if !access.all_databases
-                                && !config
-                                    .database
-                                    .as_deref()
-                                    .is_some_and(|cur| access.allows_listed_database(cur))
+                                && !config.database.as_deref().is_some_and(|cur| access.allows_listed_database(cur))
                             {
                                 config.database = access.databases.first().cloned();
                             }

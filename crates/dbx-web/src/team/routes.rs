@@ -72,16 +72,10 @@ pub async fn get_my_grants(
     let principal = team.require_principal().map_err(AppError::unauthorized)?;
     if principal.role == TeamRole::Admin {
         let connections = state.app.storage.load_connections().await.map_err(AppError::from)?;
-        let all = connections
-            .into_iter()
-            .map(|c| EffectiveConnectionAccess::full_admin(&c.id))
-            .collect();
+        let all = connections.into_iter().map(|c| EffectiveConnectionAccess::full_admin(&c.id)).collect();
         return Ok(Json(all));
     }
-    let map = team
-        .iam
-        .effective_access_map(&principal.user_id, principal.role)
-        .map_err(AppError::internal)?;
+    let map = team.iam.effective_access_map(&principal.user_id, principal.role).map_err(AppError::internal)?;
     Ok(Json(map.into_values().collect()))
 }
 
@@ -304,11 +298,7 @@ pub async fn upsert_grant(
     let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
     let actor = team.require_principal().map_err(AppError::unauthorized)?;
     let grant = team.iam.upsert_grant(input, &actor.username).map_err(AppError::bad_request)?;
-    let scope_desc = if grant.all_databases {
-        "*".to_string()
-    } else {
-        grant.databases.join(",")
-    };
+    let scope_desc = if grant.all_databases { "*".to_string() } else { grant.databases.join(",") };
     team.audit
         .record_management_event(
             &actor,
@@ -400,9 +390,7 @@ pub async fn query_audit_events(
     Ok(Json(page))
 }
 
-pub async fn verify_audit_chain(
-    State(state): State<Arc<WebState>>,
-) -> Result<Json<AuditChainVerifyResult>, AppError> {
+pub async fn verify_audit_chain(State(state): State<Arc<WebState>>) -> Result<Json<AuditChainVerifyResult>, AppError> {
     let team = state.app.team_runtime().ok_or_else(|| AppError::bad_request("Team mode is not enabled"))?;
     let result = team.audit.verify_hash_chain(None).map_err(AppError::internal)?;
     Ok(Json(result))

@@ -16,9 +16,10 @@ use std::future::Future;
 pub fn spawn_export_task(task: impl Future<Output = ()> + Send + 'static) {
     let handle = tokio::runtime::Handle::current();
     let credential_owner = crate::session_credentials::current_credential_owner();
-    let wrapped = crate::team::inherit_current_principal(
-        crate::session_credentials::with_credential_owner(credential_owner, task),
-    );
+    let wrapped = crate::team::inherit_current_principal(crate::session_credentials::with_credential_owner(
+        credential_owner,
+        task,
+    ));
     tokio::task::spawn_blocking(move || handle.block_on(wrapped));
 }
 

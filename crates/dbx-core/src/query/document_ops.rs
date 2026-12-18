@@ -591,10 +591,7 @@ pub async fn find_documents_core_with_total(
         connection_id,
         Some(database),
         crate::team::ClassifiedOperation::new(crate::team::OperationPerm::Query, "MONGO:FIND"),
-        &format!(
-            "db.{collection}.find({}).skip({skip}).limit({limit})",
-            filter.unwrap_or("{}")
-        ),
+        &format!("db.{collection}.find({}).skip({skip}).limit({limit})", filter.unwrap_or("{}")),
         "mongo",
         "user",
     )
@@ -950,7 +947,9 @@ pub async fn update_document_core(
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
         match &pool {
-            PoolKind::MongoDb(client) => mongo_driver::update_document(client, database, collection, id, doc_json).await,
+            PoolKind::MongoDb(client) => {
+                mongo_driver::update_document(client, database, collection, id, doc_json).await
+            }
             PoolKind::DynamoDb(client) => {
                 let client = client.clone();
                 dynamodb_driver::update_item(&client, collection, id, doc_json).await
@@ -1038,7 +1037,9 @@ pub async fn delete_document_core_with_type(
 ) -> Result<u64, String> {
     let id_preview = match &id {
         DocumentDeleteId::Text(t) => t.clone(),
-        DocumentDeleteId::MongoDocument { bson_document } => serde_json::Value::Object(bson_document.clone()).to_string(),
+        DocumentDeleteId::MongoDocument { bson_document } => {
+            serde_json::Value::Object(bson_document.clone()).to_string()
+        }
     };
     let ticket = crate::team::team_begin_mongo(
         state,

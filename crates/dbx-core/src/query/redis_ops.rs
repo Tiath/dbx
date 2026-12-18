@@ -31,16 +31,8 @@ async fn audit_redis_op<T, F>(
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
-    let ticket = crate::team::team_begin_redis(
-        state,
-        connection_id,
-        db,
-        &command_display,
-        classified,
-        "redis",
-        origin,
-    )
-    .await?;
+    let ticket =
+        crate::team::team_begin_redis(state, connection_id, db, &command_display, classified, "redis", origin).await?;
     let res = fut.await;
     crate::team::team_finish_result(state, ticket, &res, false, counts);
     res
@@ -356,14 +348,24 @@ pub async fn redis_get_value_in_db_with_preview_limit_core(
                         RedisConnection::Direct(con) => {
                             let mut con = con.lock().await;
                             redis_driver::select_db(&mut *con, db).await?;
-                            redis_driver::get_value_scoped_with_preview_limit(&mut *con, &key, &scope, preview_limit_bytes)
-                                .await
+                            redis_driver::get_value_scoped_with_preview_limit(
+                                &mut *con,
+                                &key,
+                                &scope,
+                                preview_limit_bytes,
+                            )
+                            .await
                         }
                         RedisConnection::Cluster(cluster) => {
                             redis_driver::ensure_cluster_database(cluster, db).await?;
                             let mut con = redis_driver::cluster_key_connection_in_db(cluster, &key, db).await?;
-                            redis_driver::get_value_scoped_with_preview_limit(&mut con, &key, &scope, preview_limit_bytes)
-                                .await
+                            redis_driver::get_value_scoped_with_preview_limit(
+                                &mut con,
+                                &key,
+                                &scope,
+                                preview_limit_bytes,
+                            )
+                            .await
                         }
                     }
                 }
@@ -2032,7 +2034,7 @@ pub async fn redis_create_monitor_core(state: &AppState, connection_id: &str) ->
         }
         if config.uses_redis_sentinel() || config.uses_redis_cluster() {
             return Err(
-                "MONITOR requires a direct Redis node connection; connect to the node you want to monitor".to_string(),
+                "MONITOR requires a direct Redis node connection; connect to the node you want to monitor".to_string()
             );
         }
         let (host, port) = state.connection_host_port(connection_id, &config).await?;

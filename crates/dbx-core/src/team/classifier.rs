@@ -147,9 +147,7 @@ pub fn classify_sql(sql: &str, db_type: DatabaseType) -> ClassifiedOperation {
     }
 
     // 4. CTEs (`WITH ...`) may embed DML in PostgreSQL
-    if first == "WITH"
-        && tokens.iter().any(|t| matches!(t.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE"))
-    {
+    if first == "WITH" && tokens.iter().any(|t| matches!(t.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")) {
         return ClassifiedOperation::new(OperationPerm::Dml, "CTE_DML");
     }
 
@@ -482,9 +480,8 @@ pub fn redact_sensitive_statement(statement: &str) -> String {
         )
         .expect("valid sql secret regex")
     });
-    let redis_auth_re = REDIS_AUTH_RE.get_or_init(|| {
-        regex::Regex::new(r#"(?i)^\s*(AUTH)(?:\s+\S+)?\s+(\S+)\s*$"#).expect("valid redis auth regex")
-    });
+    let redis_auth_re = REDIS_AUTH_RE
+        .get_or_init(|| regex::Regex::new(r#"(?i)^\s*(AUTH)(?:\s+\S+)?\s+(\S+)\s*$"#).expect("valid redis auth regex"));
     let redis_cfg_re = REDIS_CONFIG_PASS_RE.get_or_init(|| {
         regex::Regex::new(r#"(?i)\b(CONFIG\s+SET\s+(?:requirepass|masterauth)\s+)(\S+|"[^"]*"|'[^']*')"#)
             .expect("valid redis config pass regex")

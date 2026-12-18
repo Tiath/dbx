@@ -421,9 +421,8 @@ impl TeamIamStore {
 
     pub fn has_any_users(&self) -> Result<bool, String> {
         self.db.with_connection(|conn| {
-            let count: i64 = conn
-                .query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0))
-                .map_err(|e| e.to_string())?;
+            let count: i64 =
+                conn.query_row("SELECT COUNT(1) FROM team_users", [], |row| row.get(0)).map_err(|e| e.to_string())?;
             Ok(count > 0)
         })
     }
@@ -745,11 +744,9 @@ impl TeamIamStore {
         let token_hash = hash_session_token(raw_token);
         self.db.with_connection(|conn| {
             let sid: Option<String> = conn
-                .query_row(
-                    "SELECT session_id FROM team_sessions WHERE token_hash = ?1",
-                    params![token_hash],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT session_id FROM team_sessions WHERE token_hash = ?1", params![token_hash], |r| {
+                    r.get(0)
+                })
                 .optional()
                 .map_err(|e| e.to_string())?;
             conn.execute("DELETE FROM team_sessions WHERE token_hash = ?1", params![token_hash])
@@ -908,13 +905,8 @@ impl TeamIamStore {
 
     pub fn create_user(&self, input: CreateTeamUserInput) -> Result<TeamUser, String> {
         let username = validate_username(&input.username)?;
-        let display_name = input
-            .display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&username)
-            .to_string();
+        let display_name =
+            input.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&username).to_string();
         let password_hash = hash_password(&input.password)?;
         let now = now_unix_secs();
         let id = Uuid::new_v4().to_string();
@@ -973,9 +965,7 @@ impl TeamIamStore {
     pub fn update_user(&self, user_id: &str, input: UpdateTeamUserInput) -> Result<(TeamUser, Vec<String>), String> {
         let now = now_unix_secs();
         self.db.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let current = tx
                 .query_row(
                     "SELECT tenant_id, username, display_name, role, enabled, must_change_password, created_at
@@ -1078,9 +1068,7 @@ impl TeamIamStore {
 
     pub fn delete_user(&self, user_id: &str) -> Result<Vec<String>, String> {
         self.db.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let row = tx
                 .query_row("SELECT role, enabled FROM team_users WHERE id = ?1", params![user_id], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
@@ -1106,8 +1094,7 @@ impl TeamIamStore {
                 params![user_id],
             )
             .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM team_users WHERE id = ?1", params![user_id])
-                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM team_users WHERE id = ?1", params![user_id]).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             Ok(revoked)
         })
@@ -1161,9 +1148,7 @@ impl TeamIamStore {
         let now = now_unix_secs();
         let id = Uuid::new_v4().to_string();
         self.db.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO team_groups (id, tenant_id, name, description, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
@@ -1201,9 +1186,7 @@ impl TeamIamStore {
         }
         let now = now_unix_secs();
         self.db.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             let created_at: i64 = tx
                 .query_row("SELECT created_at FROM team_groups WHERE id = ?1", params![group_id], |r| r.get(0))
                 .optional()
@@ -1242,17 +1225,14 @@ impl TeamIamStore {
 
     pub fn delete_group(&self, group_id: &str) -> Result<(), String> {
         self.db.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| e.to_string())?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
             tx.execute(
                 "DELETE FROM team_connection_grants WHERE subject_type = 'group' AND subject_id = ?1",
                 params![group_id],
             )
             .map_err(|e| e.to_string())?;
-            let deleted = tx
-                .execute("DELETE FROM team_groups WHERE id = ?1", params![group_id])
-                .map_err(|e| e.to_string())?;
+            let deleted =
+                tx.execute("DELETE FROM team_groups WHERE id = ?1", params![group_id]).map_err(|e| e.to_string())?;
             if deleted == 0 {
                 return Err("Group not found".to_string());
             }
@@ -1364,10 +1344,8 @@ impl TeamIamStore {
                     (existing_id, created)
                 }
                 None => {
-                    let new_id = input
-                        .id
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let new_id =
+                        input.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| Uuid::new_v4().to_string());
                     conn.execute(
                         "INSERT INTO team_connection_grants
                          (id, tenant_id, connection_id, subject_type, subject_id, db_scope_json,
@@ -1578,9 +1556,7 @@ fn load_user_group_ids_on_conn(conn: &rusqlite::Connection, user_id: &str) -> Re
     let mut stmt = conn
         .prepare("SELECT group_id FROM team_group_members WHERE user_id = ?1 ORDER BY group_id")
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params![user_id], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(|e| e.to_string())?);
@@ -1595,12 +1571,9 @@ fn revoke_user_sessions_on_conn(
 ) -> Result<Vec<String>, String> {
     let mut revoked = Vec::new();
     {
-        let mut stmt = conn
-            .prepare("SELECT session_id FROM team_sessions WHERE user_id = ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![user_id], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
+        let mut stmt =
+            conn.prepare("SELECT session_id FROM team_sessions WHERE user_id = ?1").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
         for r in rows {
             let sid = r.map_err(|e| e.to_string())?;
             if keep_session_id != Some(sid.as_str()) {
@@ -1609,14 +1582,10 @@ fn revoke_user_sessions_on_conn(
         }
     }
     if let Some(keep) = keep_session_id {
-        conn.execute(
-            "DELETE FROM team_sessions WHERE user_id = ?1 AND session_id != ?2",
-            params![user_id, keep],
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        conn.execute("DELETE FROM team_sessions WHERE user_id = ?1", params![user_id])
+        conn.execute("DELETE FROM team_sessions WHERE user_id = ?1 AND session_id != ?2", params![user_id, keep])
             .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute("DELETE FROM team_sessions WHERE user_id = ?1", params![user_id]).map_err(|e| e.to_string())?;
     }
     Ok(revoked)
 }
@@ -1628,12 +1597,9 @@ fn revoke_user_sessions_on_tx(
 ) -> Result<Vec<String>, String> {
     let mut revoked = Vec::new();
     {
-        let mut stmt = tx
-            .prepare("SELECT session_id FROM team_sessions WHERE user_id = ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![user_id], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
+        let mut stmt =
+            tx.prepare("SELECT session_id FROM team_sessions WHERE user_id = ?1").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
         for r in rows {
             let sid = r.map_err(|e| e.to_string())?;
             if keep_session_id != Some(sid.as_str()) {
@@ -1642,14 +1608,10 @@ fn revoke_user_sessions_on_tx(
         }
     }
     if let Some(keep) = keep_session_id {
-        tx.execute(
-            "DELETE FROM team_sessions WHERE user_id = ?1 AND session_id != ?2",
-            params![user_id, keep],
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        tx.execute("DELETE FROM team_sessions WHERE user_id = ?1", params![user_id])
+        tx.execute("DELETE FROM team_sessions WHERE user_id = ?1 AND session_id != ?2", params![user_id, keep])
             .map_err(|e| e.to_string())?;
+    } else {
+        tx.execute("DELETE FROM team_sessions WHERE user_id = ?1", params![user_id]).map_err(|e| e.to_string())?;
     }
     Ok(revoked)
 }

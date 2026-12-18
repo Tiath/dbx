@@ -158,7 +158,8 @@ fn mysql_database_list_timeout(config: Option<&ConnectionConfig>) -> Duration {
 }
 
 pub async fn list_databases_core(state: &AppState, connection_id: &str) -> Result<Vec<db::DatabaseInfo>, String> {
-    let list = retry_metadata_connection(state, connection_id, None, || list_databases_once(state, connection_id)).await?;
+    let list =
+        retry_metadata_connection(state, connection_id, None, || list_databases_once(state, connection_id)).await?;
     filter_team_databases(state, connection_id, list)
 }
 

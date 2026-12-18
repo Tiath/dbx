@@ -140,22 +140,14 @@ async fn iam_group_grants_db_scope_and_fail_closed_audit_gateway_work_end_to_end
                 subject_id: analysts.id.clone(),
                 all_databases: false,
                 databases: vec!["analytics".to_string()],
-                perms: PermSet {
-                    can_query: true,
-                    can_dml: false,
-                    can_ddl: false,
-                    can_export: false,
-                    can_admin: false,
-                },
+                perms: PermSet { can_query: true, can_dml: false, can_ddl: false, can_export: false, can_admin: false },
             },
             "admin",
         )
         .expect("grant group");
 
-    let (_, raw_token, session_id) = runtime
-        .iam
-        .authenticate("alice", "AlicePass#1", Some("10.10.1.5"), Some("Vitest"), 3600)
-        .expect("login alice");
+    let (_, raw_token, session_id) =
+        runtime.iam.authenticate("alice", "AlicePass#1", Some("10.10.1.5"), Some("Vitest"), 3600).expect("login alice");
     let resolved = runtime.iam.resolve_session(&raw_token, 1800).expect("resolve").expect("active session");
     assert_eq!(resolved.0.username, "alice");
 

@@ -25,8 +25,8 @@ pub use principal::{
     with_system_principal, OperationPerm, PermSet, Principal, TeamRole,
 };
 pub use runtime::{
-    base_connection_id, lookup_connection_config, team_begin_mongo, team_begin_mongo_aggregate,
-    team_begin_mongo_run_command, team_begin_redis, team_begin_sql, team_begin_sql_batch,
+    backend_error_audit_text, base_connection_id, lookup_connection_config, team_begin_mongo,
+    team_begin_mongo_aggregate, team_begin_mongo_run_command, team_begin_redis, team_begin_sql, team_begin_sql_batch,
     team_check_sql_permission_only, team_finish_batch_tickets, team_finish_ok, team_finish_result, TeamRuntime,
     TeamRuntimeConfig,
 };

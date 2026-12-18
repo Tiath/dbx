@@ -51,12 +51,7 @@ pub fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
             return Some(first.to_string());
         }
     }
-    headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    headers.get("x-real-ip").and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 pub fn extract_user_agent(headers: &HeaderMap) -> Option<String> {

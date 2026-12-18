@@ -30,12 +30,10 @@ pub struct TeamRuntimeConfig {
 
 impl TeamRuntimeConfig {
     pub fn from_data_dir(data_dir: &Path) -> Self {
-        let audit_dir = std::env::var_os("DBX_AUDIT_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| data_dir.to_path_buf());
-        let audit_metadata = std::env::var("DBX_AUDIT_LEVEL")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
+        let audit_dir =
+            std::env::var_os("DBX_AUDIT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| data_dir.to_path_buf());
+        let audit_metadata =
+            std::env::var("DBX_AUDIT_LEVEL").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("full"));
         let session_ttl_secs = std::env::var("DBX_SESSION_TTL_HOURS")
             .ok()
             .and_then(|v| v.trim().parse::<i64>().ok())
@@ -290,9 +288,8 @@ impl TeamRuntime {
             } else if let Some(select_db) = extract_redis_select_db(command_display) {
                 let sel_str = select_db.to_string();
                 if !access.allows_database(Some(&sel_str)) {
-                    deny_reason = Some(format!(
-                        "Permission denied: SELECT db '{sel_str}' is outside authorized database scope"
-                    ));
+                    deny_reason =
+                        Some(format!("Permission denied: SELECT db '{sel_str}' is outside authorized database scope"));
                 }
             }
             if let Some(reason) = deny_reason {
@@ -312,8 +309,13 @@ impl TeamRuntime {
                     statement_text: command_display.to_string(),
                     execution_id: None,
                 };
-                self.audit
-                    .record_immediate(start, AuditDecision::Denied, Some(&reason), AuditStatus::Denied, Some(&reason))?;
+                self.audit.record_immediate(
+                    start,
+                    AuditDecision::Denied,
+                    Some(&reason),
+                    AuditStatus::Denied,
+                    Some(&reason),
+                )?;
                 return Err(reason);
             }
         }
@@ -386,8 +388,13 @@ impl TeamRuntime {
                     statement_text: statement_display.to_string(),
                     execution_id: None,
                 };
-                self.audit
-                    .record_immediate(start, AuditDecision::Denied, Some(&reason), AuditStatus::Denied, Some(&reason))?;
+                self.audit.record_immediate(
+                    start,
+                    AuditDecision::Denied,
+                    Some(&reason),
+                    AuditStatus::Denied,
+                    Some(&reason),
+                )?;
                 return Err(reason);
             }
         }
@@ -453,8 +460,13 @@ impl TeamRuntime {
                     statement_text: detail.to_string(),
                     execution_id: None,
                 };
-                self.audit
-                    .record_immediate(start, AuditDecision::Denied, Some(&reason), AuditStatus::Denied, Some(&reason))?;
+                self.audit.record_immediate(
+                    start,
+                    AuditDecision::Denied,
+                    Some(&reason),
+                    AuditStatus::Denied,
+                    Some(&reason),
+                )?;
                 return Err(reason);
             }
         }
@@ -559,9 +571,7 @@ fn validate_sql_access(
     if !access.all_databases && is_mysql_family {
         for ref_db in extract_mysql_referenced_databases(sql) {
             if !access.allows_database(Some(&ref_db)) {
-                return Err(format!(
-                    "Permission denied: SQL references unauthorized database '{ref_db}'"
-                ));
+                return Err(format!("Permission denied: SQL references unauthorized database '{ref_db}'"));
             }
         }
     }
@@ -578,9 +588,7 @@ pub fn extract_mysql_referenced_databases(sql: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let unquote = |ident: &str| -> String {
-        ident.trim_matches(|c| matches!(c, '`' | '"')).trim().to_string()
-    };
+    let unquote = |ident: &str| -> String { ident.trim_matches(|c| matches!(c, '`' | '"')).trim().to_string() };
 
     for idx in 0..raw_tokens.len() {
         let upper = raw_tokens[idx].to_ascii_uppercase();
@@ -850,4 +858,8 @@ pub fn team_finish_batch_tickets<E: std::fmt::Display>(
         };
         team.finish_ticket(Some(ticket), finish);
     }
+}
+
+pub fn backend_error_audit_text(err: &crate::backend_error::BackendError) -> String {
+    err.detail().unwrap_or_else(|| err.code()).to_string()
 }

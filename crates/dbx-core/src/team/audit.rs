@@ -353,10 +353,9 @@ impl TeamAuditStore {
         let (redacted_statement, statement_truncated, statement_hash) =
             prepare_statement_for_audit(&start.statement_text);
 
-        self.db
-            .with_connection(|conn| {
-                conn.execute(
-                    "INSERT INTO audit_inflight (
+        self.db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO audit_inflight (
                         ticket_id, ts_start_ms, user_id, username, role, session_id, client_ip,
                         category, source, origin, connection_id, connection_name, db_type, db_host,
                         database_name, schema_name, operation_perm, statement_type,
@@ -367,51 +366,42 @@ impl TeamAuditStore {
                         ?15, ?16, ?17, ?18,
                         ?19, ?20, ?21, ?22
                     )",
-                    params![
-                        ticket_id,
-                        ts_start_ms,
-                        start.principal.user_id,
-                        start.principal.username,
-                        start.principal.role.as_str(),
-                        start.principal.session_id,
-                        start.principal.client_ip,
-                        start.category.as_str(),
-                        start.source,
-                        start.origin,
-                        start.connection_id,
-                        start.connection_name,
-                        start.db_type,
-                        start.db_host,
-                        start.database_name,
-                        start.schema_name,
-                        start.operation_perm.as_str(),
-                        start.statement_type,
-                        redacted_statement,
-                        i64::from(statement_truncated),
-                        statement_hash,
-                        start.execution_id,
-                    ],
-                )
-                .map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))?;
-                Ok(())
-            })?;
+                params![
+                    ticket_id,
+                    ts_start_ms,
+                    start.principal.user_id,
+                    start.principal.username,
+                    start.principal.role.as_str(),
+                    start.principal.session_id,
+                    start.principal.client_ip,
+                    start.category.as_str(),
+                    start.source,
+                    start.origin,
+                    start.connection_id,
+                    start.connection_name,
+                    start.db_type,
+                    start.db_host,
+                    start.database_name,
+                    start.schema_name,
+                    start.operation_perm.as_str(),
+                    start.statement_type,
+                    redacted_statement,
+                    i64::from(statement_truncated),
+                    statement_hash,
+                    start.execution_id,
+                ],
+            )
+            .map_err(|e| format!("Audit gateway write failed (fail-closed): {e}"))?;
+            Ok(())
+        })?;
 
-        Ok(AuditTicket {
-            ticket_id,
-            ts_start_ms,
-            start,
-            redacted_statement,
-            statement_truncated,
-            statement_hash,
-        })
+        Ok(AuditTicket { ticket_id, ts_start_ms, start, redacted_statement, statement_truncated, statement_hash })
     }
 
     /// Finalize an inflight execution into the append-only hash-chained `audit_events` log.
     pub fn finish_execution(&self, ticket: AuditTicket, finish: AuditFinishInput) -> Result<(), String> {
         let ts_end_ms = now_unix_ms().max(ticket.ts_start_ms);
-        let duration_ms = finish
-            .duration_ms_override
-            .unwrap_or_else(|| ts_end_ms.saturating_sub(ticket.ts_start_ms));
+        let duration_ms = finish.duration_ms_override.unwrap_or_else(|| ts_end_ms.saturating_sub(ticket.ts_start_ms));
         self.db.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -568,9 +558,8 @@ impl TeamAuditStore {
             );
 
             let mut stmt = conn.prepare(&list_sql).map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params_from_iter(page_values.iter()), map_audit_event_row)
-                .map_err(|e| e.to_string())?;
+            let rows =
+                stmt.query_map(params_from_iter(page_values.iter()), map_audit_event_row).map_err(|e| e.to_string())?;
             let mut items = Vec::new();
             for row in rows {
                 items.push(row.map_err(|e| e.to_string())?);
@@ -887,9 +876,7 @@ fn append_event_on_tx(
 }
 
 fn recover_inflight_on_startup(conn: &mut rusqlite::Connection) -> Result<(), String> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
     let inflight_rows = {
         let mut stmt = tx
             .prepare(

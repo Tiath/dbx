@@ -329,8 +329,9 @@ pub async fn execute_import(
     let state_clone = state.clone();
     let credential_owner = dbx_core::session_credentials::current_credential_owner();
 
-    tokio::spawn(dbx_core::team::inherit_current_principal(
-        dbx_core::session_credentials::with_credential_owner(credential_owner, async move {
+    tokio::spawn(dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        async move {
             let db_type = match transfer::get_db_type(&app, &req.connection_id).await {
                 Ok(t) => t,
                 Err(e) => {
@@ -375,8 +376,8 @@ pub async fn execute_import(
                 cleanup_uploaded_import_source(&req.file_path).await;
             }
             schedule_import_progress_cleanup(state_clone, req.import_id.clone());
-        }),
-    ));
+        },
+    )));
 
     Ok(Json(serde_json::json!({ "importId": import_id })))
 }

@@ -237,9 +237,10 @@ pub async fn start_transfer(
         send_transfer_progress(&progress_channel, &terminal);
         finish_transfer_channel(&state_clone, &task_transfer_id, &progress_channel).await;
     };
-    tokio::spawn(dbx_core::team::inherit_current_principal(
-        dbx_core::session_credentials::with_credential_owner(credential_owner, task),
-    ));
+    tokio::spawn(dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        task,
+    )));
 
     Ok(Json(serde_json::json!({ "transferId": transfer_id })))
 }

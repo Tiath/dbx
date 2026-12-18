@@ -1611,8 +1611,9 @@ pub fn spawn_detached_statement<K: Send + 'static>(
 ) -> tokio::sync::oneshot::Receiver<Result<db::QueryResult, QueryExecutionError>> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let credential_owner = crate::session_credentials::current_credential_owner();
-    tokio::spawn(crate::team::inherit_current_principal(
-        crate::session_credentials::with_credential_owner(credential_owner, async move {
+    tokio::spawn(crate::team::inherit_current_principal(crate::session_credentials::with_credential_owner(
+        credential_owner,
+        async move {
             // Keep the running-task registration alive until the server call really
             // finishes, so the user can still cancel it after the deadline passes.
             let _keep_alive = keep_alive;
@@ -1632,8 +1633,8 @@ pub fn spawn_detached_statement<K: Send + 'static>(
             )
             .await;
             let _ = result_tx.send(result);
-        }),
-    ));
+        },
+    )));
     result_rx
 }
 
@@ -3535,13 +3536,9 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
         &mut transaction,
     ))
     .await;
-    crate::team::team_finish_result(
-        state,
-        team_ticket,
-        &result,
-        is_canceled(&cancel_token_for_observation),
-        |qr| (Some(qr.affected_rows), Some(qr.rows.len() as u64)),
-    );
+    crate::team::team_finish_result(state, team_ticket, &result, is_canceled(&cancel_token_for_observation), |qr| {
+        (Some(qr.affected_rows), Some(qr.rows.len() as u64))
+    });
     if observe {
         publish_query_finished(
             state,
@@ -4962,10 +4959,8 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                         let Some(ticket) = ticket else { continue };
                         let finish = match &batch_outcome {
                             Ok(items) => {
-                                let matched = items
-                                    .iter()
-                                    .find(|it| it.statement_index == Some(idx))
-                                    .or_else(|| items.get(idx));
+                                let matched =
+                                    items.iter().find(|it| it.statement_index == Some(idx)).or_else(|| items.get(idx));
                                 match matched {
                                     Some(it) if it.execution_error => crate::team::AuditFinishInput {
                                         status: if cancelled {
@@ -4973,7 +4968,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                                         } else {
                                             crate::team::AuditStatus::Error
                                         },
-                                        error_message: it.error.as_ref().map(|e| e.to_string()),
+                                        error_message: it.error.as_ref().map(crate::team::backend_error_audit_text),
                                         affected_rows: None,
                                         returned_rows: None,
                                         duration_ms_override: None,
@@ -8227,7 +8222,7 @@ pub async fn execute_in_manual_transaction_with_options(
                 if let Some(err_item) = first_err {
                     crate::team::AuditFinishInput {
                         status: crate::team::AuditStatus::Error,
-                        error_message: err_item.error.as_ref().map(|e| e.message.clone()),
+                        error_message: err_item.error.as_ref().map(crate::team::backend_error_audit_text),
                         affected_rows: None,
                         returned_rows: None,
                         duration_ms_override: None,

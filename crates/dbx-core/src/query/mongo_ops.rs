@@ -419,9 +419,12 @@ pub async fn mongo_show_databases_core(state: &AppState, connection_id: &str) ->
     let res = async {
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
-        let mut doc_res =
-            mongo_run_command_with_existing_pool(&pool, MONGO_SHOW_DATABASES_DATABASE, MONGO_SHOW_DATABASES_COMMAND_JSON)
-                .await?;
+        let mut doc_res = mongo_run_command_with_existing_pool(
+            &pool,
+            MONGO_SHOW_DATABASES_DATABASE,
+            MONGO_SHOW_DATABASES_COMMAND_JSON,
+        )
+        .await?;
         if let (Some(team), Some(principal)) = (state.team_runtime(), crate::team::current_principal()) {
             if !principal.is_system && principal.role != crate::team::TeamRole::Admin {
                 let base_id = crate::team::base_connection_id(connection_id);
@@ -838,7 +841,8 @@ pub async fn mongo_aggregate_documents_core(
     max_rows: Option<usize>,
     options_json: Option<&str>,
 ) -> Result<MongoDocumentResult, String> {
-    let ticket = crate::team::team_begin_mongo_aggregate(state, connection_id, database, collection, pipeline_json).await?;
+    let ticket =
+        crate::team::team_begin_mongo_aggregate(state, connection_id, database, collection, pipeline_json).await?;
     let res = async {
         ensure_document_pool(state, connection_id).await?;
         let pool = state.pool_handle(connection_id).await.ok_or("Not found")?;
@@ -1605,8 +1609,12 @@ pub async fn mongo_find_one_and_replace_core(
                 .await
             }
             PoolKind::Agent(client) => {
-                let command =
-                    mongo_driver::find_one_and_replace_command(collection, filter_json, replacement_json, options_json)?;
+                let command = mongo_driver::find_one_and_replace_command(
+                    collection,
+                    filter_json,
+                    replacement_json,
+                    options_json,
+                )?;
                 let response = agent_run_command_document(client, database, command, "findOneAndReplace").await?;
                 mongo_driver::find_and_modify_response_result(&response)
             }

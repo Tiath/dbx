@@ -587,8 +587,9 @@ pub async fn ai_agent_stream(
     let is_agent_mode = body.mode == "agent";
     let tx2 = tx.clone();
     let credential_owner = dbx_core::session_credentials::current_credential_owner();
-    let agent_task = dbx_core::team::inherit_current_principal(
-        dbx_core::session_credentials::with_credential_owner(credential_owner, async move {
+    let agent_task = dbx_core::team::inherit_current_principal(dbx_core::session_credentials::with_credential_owner(
+        credential_owner,
+        async move {
             let result = run_agent_loop(
                 &req_config,
                 &req_system_prompt,
@@ -611,8 +612,8 @@ pub async fn ai_agent_stream(
             }
 
             dbx_core::ai::unregister_stream(&sid).await;
-        }),
-    );
+        },
+    ));
     tokio::task::spawn_blocking(move || {
         let rt =
             tokio::runtime::Builder::new_current_thread().enable_all().build().expect("failed to create agent runtime");

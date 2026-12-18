@@ -147,9 +147,7 @@ pub async fn delete_tab_runtime_cache_owner(
     Query(query): Query<TabRuntimeCacheOwnerQuery>,
 ) -> Result<Json<usize>, AppError> {
     let owner_id = if state.is_team_mode() {
-        dbx_core::team::current_principal()
-            .map(|p| format!("team_u:{}", p.user_id))
-            .unwrap_or(query.owner_id)
+        dbx_core::team::current_principal().map(|p| format!("team_u:{}", p.user_id)).unwrap_or(query.owner_id)
     } else {
         query.owner_id
     };

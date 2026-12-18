@@ -112,11 +112,7 @@ pub async fn search_history(
                 connection_id,
                 database_name,
                 status,
-                keyword: if request.search_text.trim().is_empty() {
-                    None
-                } else {
-                    Some(request.search_text)
-                },
+                keyword: if request.search_text.trim().is_empty() { None } else { Some(request.search_text) },
                 limit: Some(limit),
                 offset: Some(0),
                 ..Default::default()
@@ -151,9 +147,7 @@ pub async fn load_history_connection_options(
             if ev.connection_id.is_empty() {
                 continue;
             }
-            let entry = grouped
-                .entry(ev.connection_id.clone())
-                .or_insert_with(|| (ev.connection_name, Vec::new()));
+            let entry = grouped.entry(ev.connection_id.clone()).or_insert_with(|| (ev.connection_name, Vec::new()));
             if !ev.database_name.is_empty() && !entry.1.contains(&ev.database_name) {
                 entry.1.push(ev.database_name);
             }

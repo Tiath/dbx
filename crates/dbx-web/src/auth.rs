@@ -229,10 +229,7 @@ pub async fn login(
                             AuditStatus::Denied,
                             Some("Account disabled"),
                         );
-                        return Ok((
-                            StatusCode::FORBIDDEN,
-                            Json(serde_json::json!({"error": "Account is disabled"})),
-                        )
+                        return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "Account is disabled"})))
                             .into_response());
                     }
                     AuthFailure::Locked { retry_after_secs } => {
@@ -343,12 +340,7 @@ pub async fn setup(
         if body.password.is_empty() {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let username = body
-            .username
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("admin");
+        let username = body.username.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("admin");
         let user = match team.iam.bootstrap_admin(username, &body.password) {
             Ok(u) => u,
             Err(err) => {
@@ -616,7 +608,8 @@ pub async fn logout(State(state): State<Arc<WebState>>, req: Request<axum::body:
             }
         }
         let cookie = format!("dbx_session=; Path={}; HttpOnly; Max-Age=0", session_cookie_path(&state));
-        return (StatusCode::OK, [("set-cookie", cookie.as_str())], Json(serde_json::json!({"ok": true}))).into_response();
+        return (StatusCode::OK, [("set-cookie", cookie.as_str())], Json(serde_json::json!({"ok": true})))
+            .into_response();
     }
 
     if let Some(token) = extract_session_token(&req) {
