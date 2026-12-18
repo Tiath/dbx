@@ -47,17 +47,19 @@ jobs:
         run: pnpm check:connection-types
 
       - name: Check frontend formatting (oxfmt)
+        id: oxfmt
         run: |
           pnpm exec oxfmt "apps/desktop/src/**/*.{ts,vue}"
           if ! git diff --quiet; then
-            diff_out="$(git diff --unified=2)"
-            msg="${diff_out:0:3500}"
-            msg="${msg//'%'/'%25'}"
-            msg="${msg//$'\r'/''}"
-            msg="${msg//$'\n'/'%0A'}"
-            echo "::error title=oxfmt-diff::${msg}"
-            echo "$diff_out"
-            exit 1
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            b64="$(git diff | gzip -9 | base64 -w0)"
+            echo "::error title=oxfmt-patch-gzb64::${b64:0:3800}"
+            if [[ ${#b64} -gt 3800 ]]; then
+              echo "::error title=oxfmt-patch-gzb64-part2::${b64:3800:3800}"
+            fi
+            git checkout -- .
+          else
+            echo "drift=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Lint frontend (oxlint)
@@ -99,6 +101,12 @@ jobs:
           fi
           echo "$out"
 
+      - name: Enforce zero frontend formatting drift
+        if: steps.oxfmt.outputs.drift == 'true'
+        run: |
+          echo "oxfmt detected formatting drift (see oxfmt-patch-gzb64 annotation)"
+          exit 1
+
       - name: Upload frontend dist artifact
         uses: actions/upload-artifact@v7
         with:
@@ -131,17 +139,22 @@ jobs:
           components: rustfmt
 
       - name: Check Rust formatting (cargo fmt)
+        id: rustfmt
         run: |
           cargo fmt
           if ! git diff --quiet; then
-            diff_out="$(git diff --unified=2)"
-            msg="${diff_out:0:3500}"
-            msg="${msg//'%'/'%25'}"
-            msg="${msg//$'\r'/''}"
-            msg="${msg//$'\n'/'%0A'}"
-            echo "::error title=rustfmt-diff::${msg}"
-            echo "$diff_out"
-            exit 1
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+            b64="$(git diff | gzip -9 | base64 -w0)"
+            echo "::error title=rustfmt-patch-gzb64::${b64:0:3800}"
+            if [[ ${#b64} -gt 3800 ]]; then
+              echo "::error title=rustfmt-patch-gzb64-part2::${b64:3800:3800}"
+            fi
+            if [[ ${#b64} -gt 7600 ]]; then
+              echo "::error title=rustfmt-patch-gzb64-part3::${b64:7600:3800}"
+            fi
+            git checkout -- .
+          else
+            echo "drift=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install native libraries for dbx-core and dbx-web
@@ -197,6 +210,12 @@ jobs:
             exit 1
           fi
           echo "$out"
+
+      - name: Enforce zero Rust formatting drift
+        if: steps.rustfmt.outputs.drift == 'true'
+        run: |
+          echo "cargo fmt detected formatting drift (see rustfmt-patch-gzb64 annotation)"
+          exit 1
 
       - name: Upload dbx-web binary artifact
         uses: actions/upload-artifact@v7
