@@ -145,13 +145,13 @@ jobs:
           if ! git diff --quiet; then
             echo "drift=true" >> "$GITHUB_OUTPUT"
             b64="$(git diff | gzip -9 | base64 -w0)"
-            echo "::error title=rustfmt-patch-gzb64::${b64:0:3800}"
-            if [[ ${#b64} -gt 3800 ]]; then
-              echo "::error title=rustfmt-patch-gzb64-part2::${b64:3800:3800}"
-            fi
-            if [[ ${#b64} -gt 7600 ]]; then
-              echo "::error title=rustfmt-patch-gzb64-part3::${b64:7600:3800}"
-            fi
+            idx=0
+            part=0
+            while [[ $idx -lt ${#b64} ]]; do
+              printf "::error title=rustfmt-patch-gzb64-%02d::%s\n" "$part" "${b64:$idx:3600}"
+              idx=$((idx + 3600))
+              part=$((part + 1))
+            done
             git checkout -- .
           else
             echo "drift=false" >> "$GITHUB_OUTPUT"
@@ -170,7 +170,7 @@ jobs:
           workspaces: "./ -> target"
           shared-key: team-linux-x86_64
           cache-workspace-crates: true
-          cache-on-failure: false
+          cache-on-failure: true
 
       - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
         run: |

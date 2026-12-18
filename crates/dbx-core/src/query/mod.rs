@@ -4973,7 +4973,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
                                         } else {
                                             crate::team::AuditStatus::Error
                                         },
-                                        error_message: it.error.as_ref().map(|e| e.message.clone()),
+                                        error_message: it.error.as_ref().map(|e| e.to_string()),
                                         affected_rows: None,
                                         returned_rows: None,
                                         duration_ms_override: None,

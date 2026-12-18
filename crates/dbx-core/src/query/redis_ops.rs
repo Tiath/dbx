@@ -259,30 +259,40 @@ async fn redis_scan_values_controlled(
         return Ok(RedisValueScanPage::cancelled(*cursor, 0));
     };
     if let Err(err) = pool {
-        let fail: Result<(), String> = Err(err);
+        let fail: Result<(), String> = Err(err.clone());
         crate::team::team_finish_result(state, ticket, &fail, false, |_| (None, None));
-        fail?;
+        return Err(err);
     }
-    let pool = state.pool_handle(connection_id).await.ok_or("Connection not found")?;
+    let Some(pool) = state.pool_handle(connection_id).await else {
+        let err = "Connection not found".to_string();
+        let fail: Result<(), String> = Err(err.clone());
+        crate::team::team_finish_result(state, ticket, &fail, false, |_| (None, None));
+        return Err(err);
+    };
     let mut limit = redis_scan_count_limit(state, connection_id).await;
     let result = match &pool {
         PoolKind::Redis(redis) => match redis.as_ref() {
             RedisConnection::Direct(direct) => {
-                let Some(con) = control.wait(direct.value_scan_connection(*db)).await else {
+                let Some(con_res) = control.wait(direct.value_scan_connection(*db)).await else {
                     crate::team::team_finish_ok(state, ticket, None, Some(0));
                     return Ok(RedisValueScanPage::cancelled(*cursor, 0));
                 };
-                redis_driver::scan_values_page_controlled(
-                    &mut con?,
-                    *cursor,
-                    pattern,
-                    query,
-                    *include_key_matches,
-                    *count,
-                    &mut limit,
-                    control,
-                )
-                .await
+                match con_res {
+                    Ok(mut con) => {
+                        redis_driver::scan_values_page_controlled(
+                            &mut con,
+                            *cursor,
+                            pattern,
+                            query,
+                            *include_key_matches,
+                            *count,
+                            &mut limit,
+                            control,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                }
             }
             RedisConnection::Cluster(cluster) => {
                 redis_driver::scan_cluster_values_page_controlled(
@@ -299,7 +309,7 @@ async fn redis_scan_values_controlled(
                 .await
             }
         },
-        _ => return Err("Not a Redis connection".to_string()),
+        _ => Err("Not a Redis connection".to_string()),
     };
     remember_redis_scan_count_limit(state, connection_id, limit).await;
     crate::team::team_finish_result(state, ticket, &result, false, |p| (None, Some(p.result.keys.len() as u64)));

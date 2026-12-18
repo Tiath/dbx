@@ -135,12 +135,7 @@ const availableTabs = computed<Array<{ id: TeamTabId; label: string }>>(() => {
     },
   ];
   if (isAdmin.value) {
-    list.push(
-      { id: "grants", label: isZh.value ? "数据库与操作授权" : "DB & Action Grants" },
-      { id: "users", label: isZh.value ? "用户管理" : "Users" },
-      { id: "groups", label: isZh.value ? "用户组管理" : "Groups" },
-      { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" },
-    );
+    list.push({ id: "grants", label: isZh.value ? "数据库与操作授权" : "DB & Action Grants" }, { id: "users", label: isZh.value ? "用户管理" : "Users" }, { id: "groups", label: isZh.value ? "用户组管理" : "Groups" }, { id: "sessions", label: isZh.value ? "在线会话" : "Active Sessions" });
   }
   list.push({ id: "profile", label: isZh.value ? "我的权限与密码" : "My Access & Password" });
   return list;
@@ -721,13 +716,7 @@ async function handleChangeOwnPassword() {
                   <tr v-if="auditItems.length === 0">
                     <td colspan="7" class="px-4 py-10 text-center text-muted-foreground">{{ isZh ? "暂无匹配的审计记录" : "No matching audit events" }}</td>
                   </tr>
-                  <tr
-                    v-for="ev in auditItems"
-                    :key="ev.eventId"
-                    class="border-b last:border-b-0 cursor-pointer transition-colors hover:bg-muted/50"
-                    :class="{ 'bg-primary/10': selectedAuditEvent?.eventId === ev.eventId }"
-                    @click="selectedAuditEvent = ev"
-                  >
+                  <tr v-for="ev in auditItems" :key="ev.eventId" class="border-b last:border-b-0 cursor-pointer transition-colors hover:bg-muted/50" :class="{ 'bg-primary/10': selectedAuditEvent?.eventId === ev.eventId }" @click="selectedAuditEvent = ev">
                     <td class="px-2.5 py-2 font-mono text-muted-foreground">{{ ev.seq }}</td>
                     <td class="px-2.5 py-2 whitespace-nowrap">{{ formatTimeMs(ev.tsStartMs) }}</td>
                     <td class="px-2.5 py-2 font-medium">{{ ev.username }}</td>
@@ -789,18 +778,40 @@ async function handleChangeOwnPassword() {
             </div>
             <template v-else>
               <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
-                <div><span class="text-muted-foreground">{{ isZh ? "执行账号：" : "User: " }}</span><span class="font-medium">{{ selectedAuditEvent.username }} ({{ selectedAuditEvent.role }})</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "客户端 IP：" : "Client IP: " }}</span><span class="font-mono">{{ selectedAuditEvent.clientIp || "-" }}</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "目标连接：" : "Connection: " }}</span><span class="font-medium">{{ selectedAuditEvent.connectionName || selectedAuditEvent.connectionId || "-" }}</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "引擎 / 库：" : "Engine / DB: " }}</span><span>{{ selectedAuditEvent.dbType || "-" }} / {{ selectedAuditEvent.databaseName || "*" }}</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "操作类型：" : "Operation: " }}</span><span class="font-mono">{{ selectedAuditEvent.operationPerm }} ({{ selectedAuditEvent.statementType }})</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "耗时：" : "Duration: " }}</span><span class="font-mono">{{ selectedAuditEvent.durationMs }} ms</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "影响行数：" : "Affected Rows: " }}</span><span class="font-mono">{{ selectedAuditEvent.affectedRows ?? "-" }}</span></div>
-                <div><span class="text-muted-foreground">{{ isZh ? "返回行数：" : "Returned Rows: " }}</span><span class="font-mono">{{ selectedAuditEvent.returnedRows ?? "-" }}</span></div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "执行账号：" : "User: " }}</span
+                  ><span class="font-medium">{{ selectedAuditEvent.username }} ({{ selectedAuditEvent.role }})</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "客户端 IP：" : "Client IP: " }}</span
+                  ><span class="font-mono">{{ selectedAuditEvent.clientIp || "-" }}</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "目标连接：" : "Connection: " }}</span
+                  ><span class="font-medium">{{ selectedAuditEvent.connectionName || selectedAuditEvent.connectionId || "-" }}</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "引擎 / 库：" : "Engine / DB: " }}</span
+                  ><span>{{ selectedAuditEvent.dbType || "-" }} / {{ selectedAuditEvent.databaseName || "*" }}</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "操作类型：" : "Operation: " }}</span
+                  ><span class="font-mono">{{ selectedAuditEvent.operationPerm }} ({{ selectedAuditEvent.statementType }})</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "耗时：" : "Duration: " }}</span
+                  ><span class="font-mono">{{ selectedAuditEvent.durationMs }} ms</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "影响行数：" : "Affected Rows: " }}</span
+                  ><span class="font-mono">{{ selectedAuditEvent.affectedRows ?? "-" }}</span>
+                </div>
+                <div>
+                  <span class="text-muted-foreground">{{ isZh ? "返回行数：" : "Returned Rows: " }}</span
+                  ><span class="font-mono">{{ selectedAuditEvent.returnedRows ?? "-" }}</span>
+                </div>
               </div>
-              <div v-if="selectedAuditEvent.denyReason" class="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
-                {{ isZh ? "拦截原因：" : "Denied Reason: " }}{{ selectedAuditEvent.denyReason }}
-              </div>
+              <div v-if="selectedAuditEvent.denyReason" class="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">{{ isZh ? "拦截原因：" : "Denied Reason: " }}{{ selectedAuditEvent.denyReason }}</div>
               <div v-if="selectedAuditEvent.errorMessage && selectedAuditEvent.errorMessage !== selectedAuditEvent.denyReason" class="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300 break-all">
                 {{ isZh ? "错误信息：" : "Error: " }}{{ selectedAuditEvent.errorMessage }}
               </div>
@@ -871,23 +882,33 @@ async function handleChangeOwnPassword() {
             <div class="space-y-1.5 rounded-md border bg-background p-2.5 text-xs">
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="grantPerms.canQuery" type="checkbox" class="rounded border-input" />
-                <span><strong>{{ isZh ? "数据查询 (query)" : "Query" }}</strong> — {{ isZh ? "SELECT / EXPLAIN / 浏览表与键值" : "SELECT / EXPLAIN / browse data" }}</span>
+                <span
+                  ><strong>{{ isZh ? "数据查询 (query)" : "Query" }}</strong> — {{ isZh ? "SELECT / EXPLAIN / 浏览表与键值" : "SELECT / EXPLAIN / browse data" }}</span
+                >
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="grantPerms.canDml" type="checkbox" class="rounded border-input" />
-                <span><strong>{{ isZh ? "数据变更 (dml)" : "DML" }}</strong> — {{ isZh ? "INSERT / UPDATE / DELETE / 数据导入与写入" : "INSERT / UPDATE / DELETE / import" }}</span>
+                <span
+                  ><strong>{{ isZh ? "数据变更 (dml)" : "DML" }}</strong> — {{ isZh ? "INSERT / UPDATE / DELETE / 数据导入与写入" : "INSERT / UPDATE / DELETE / import" }}</span
+                >
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="grantPerms.canDdl" type="checkbox" class="rounded border-input" />
-                <span><strong>{{ isZh ? "结构变更 (ddl)" : "DDL" }}</strong> — {{ isZh ? "CREATE / ALTER / DROP / TRUNCATE / 索引" : "CREATE / ALTER / DROP / TRUNCATE" }}</span>
+                <span
+                  ><strong>{{ isZh ? "结构变更 (ddl)" : "DDL" }}</strong> — {{ isZh ? "CREATE / ALTER / DROP / TRUNCATE / 索引" : "CREATE / ALTER / DROP / TRUNCATE" }}</span
+                >
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="grantPerms.canExport" type="checkbox" class="rounded border-input" />
-                <span><strong>{{ isZh ? "数据导出 (export)" : "Export" }}</strong> — {{ isZh ? "结果集导出 / 整表导出 / 库备份下载" : "Export & download files" }}</span>
+                <span
+                  ><strong>{{ isZh ? "数据导出 (export)" : "Export" }}</strong> — {{ isZh ? "结果集导出 / 整表导出 / 库备份下载" : "Export & download files" }}</span
+                >
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input v-model="grantPerms.canAdmin" type="checkbox" class="rounded border-input" />
-                <span><strong>{{ isZh ? "高危与运维 (admin)" : "Admin Ops" }}</strong> — {{ isZh ? "GRANT / KILL / FLUSHDB / CONFIG / runCommand" : "GRANT / KILL / FLUSHDB / runCommand" }}</span>
+                <span
+                  ><strong>{{ isZh ? "高危与运维 (admin)" : "Admin Ops" }}</strong> — {{ isZh ? "GRANT / KILL / FLUSHDB / CONFIG / runCommand" : "GRANT / KILL / FLUSHDB / runCommand" }}</span
+                >
               </label>
             </div>
           </div>

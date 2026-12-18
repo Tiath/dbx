@@ -92,8 +92,17 @@ pub fn classify_sql(sql: &str, db_type: DatabaseType) -> ClassifiedOperation {
     }
 
     // 2. Schema / DDL operations
-    if matches!(first, "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "REINDEX" | "CLUSTER") {
-        return ClassifiedOperation::new(OperationPerm::Ddl, first);
+    if let Some(ddl_kw) = match first {
+        "CREATE" => Some("CREATE"),
+        "ALTER" => Some("ALTER"),
+        "DROP" => Some("DROP"),
+        "TRUNCATE" => Some("TRUNCATE"),
+        "RENAME" => Some("RENAME"),
+        "REINDEX" => Some("REINDEX"),
+        "CLUSTER" => Some("CLUSTER"),
+        _ => None,
+    } {
+        return ClassifiedOperation::new(OperationPerm::Ddl, ddl_kw);
     }
     if first == "COMMENT" && second == "ON" {
         return ClassifiedOperation::new(OperationPerm::Ddl, "COMMENT");
@@ -101,19 +110,40 @@ pub fn classify_sql(sql: &str, db_type: DatabaseType) -> ClassifiedOperation {
     if first == "REFRESH" && second == "MATERIALIZED" && third == "VIEW" {
         return ClassifiedOperation::new(OperationPerm::Ddl, "REFRESH_MVIEW");
     }
-    if first == "VACUUM" || first == "OPTIMIZE" || (first == "ANALYZE" && second == "TABLE") {
-        return ClassifiedOperation::new(OperationPerm::Ddl, first);
+    if first == "VACUUM" {
+        return ClassifiedOperation::new(OperationPerm::Ddl, "VACUUM");
+    }
+    if first == "OPTIMIZE" {
+        return ClassifiedOperation::new(OperationPerm::Ddl, "OPTIMIZE");
+    }
+    if first == "ANALYZE" && second == "TABLE" {
+        return ClassifiedOperation::new(OperationPerm::Ddl, "ANALYZE");
     }
 
     // 3. Explicit DML / procedural execution
-    if matches!(first, "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "MERGE" | "UPSERT") {
-        if first == "INSERT" && has_token_pair(&tokens, "INTO", "FILES") {
+    if let Some(dml_kw) = match first {
+        "INSERT" => Some("INSERT"),
+        "UPDATE" => Some("UPDATE"),
+        "DELETE" => Some("DELETE"),
+        "REPLACE" => Some("REPLACE"),
+        "MERGE" => Some("MERGE"),
+        "UPSERT" => Some("UPSERT"),
+        _ => None,
+    } {
+        if dml_kw == "INSERT" && has_token_pair(&tokens, "INTO", "FILES") {
             return ClassifiedOperation::new(OperationPerm::Export, "INSERT_FILES");
         }
-        return ClassifiedOperation::new(OperationPerm::Dml, first);
+        return ClassifiedOperation::new(OperationPerm::Dml, dml_kw);
     }
-    if matches!(first, "CALL" | "DO" | "EXEC" | "EXECUTE" | "SUBMIT") {
-        return ClassifiedOperation::new(OperationPerm::Dml, first);
+    if let Some(proc_kw) = match first {
+        "CALL" => Some("CALL"),
+        "DO" => Some("DO"),
+        "EXEC" => Some("EXEC"),
+        "EXECUTE" => Some("EXECUTE"),
+        "SUBMIT" => Some("SUBMIT"),
+        _ => None,
+    } {
+        return ClassifiedOperation::new(OperationPerm::Dml, proc_kw);
     }
 
     // 4. CTEs (`WITH ...`) may embed DML in PostgreSQL
@@ -124,8 +154,18 @@ pub fn classify_sql(sql: &str, db_type: DatabaseType) -> ClassifiedOperation {
     }
 
     // 5. Transaction / session statements that do not mutate data on their own
-    if matches!(first, "BEGIN" | "START" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "USE") {
-        return ClassifiedOperation::new(OperationPerm::Query, first);
+    if let Some(txn_kw) = match first {
+        "BEGIN" => Some("BEGIN"),
+        "START" => Some("START"),
+        "COMMIT" => Some("COMMIT"),
+        "END" => Some("END"),
+        "ROLLBACK" => Some("ROLLBACK"),
+        "SAVEPOINT" => Some("SAVEPOINT"),
+        "RELEASE" => Some("RELEASE"),
+        "USE" => Some("USE"),
+        _ => None,
+    } {
+        return ClassifiedOperation::new(OperationPerm::Query, txn_kw);
     }
     if first == "SET" {
         return ClassifiedOperation::new(OperationPerm::Query, "SET");

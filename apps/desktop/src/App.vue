@@ -5746,7 +5746,7 @@ function handleNewConnectionRequest() {
 }
 
 function handleTeamGrantsChanged() {
-  void connectionStore.loadConnections().catch(() => {});
+  void connectionStore.initFromDisk().catch(() => {});
 }
 
 function onLoginSuccess() {
