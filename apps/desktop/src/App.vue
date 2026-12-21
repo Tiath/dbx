@@ -293,7 +293,7 @@ const CloseActionPromptDialog = defineAsyncComponent(() => import("@/components/
 const AiRunsClosePromptDialog = defineAsyncComponent(() => import("@/components/layout/AiRunsClosePromptDialog.vue"));
 const BackgroundTasksClosePromptDialog = defineAsyncComponent(() => import("@/components/layout/BackgroundTasksClosePromptDialog.vue"));
 const LoginPage = defineAsyncComponent(() => import("@/components/auth/LoginPage.vue"));
-const TeamManagementDialog = defineAsyncComponent(() => import("@/components/team/TeamManagementDialog.vue"));
+const TeamManagementPage = defineAsyncComponent(() => import("@/components/team/TeamManagementDialog.vue"));
 const QuickOpenDialog = defineAsyncComponent(() => import("@/components/quick-open/QuickOpenDialog.vue"));
 const TabSwitcherDialog = defineAsyncComponent(() => import("@/components/tabs/TabSwitcherDialog.vue"));
 const QueryEditorDdlViewDialog = defineAsyncComponent(() => import("@/components/objects/DdlViewDialog.vue"));
@@ -324,7 +324,7 @@ const { t, locale: appLocale } = useI18n();
 const startupProps = defineProps<{ startupAuthentication?: StartupAuthentication }>();
 const connectionStore = useConnectionStore();
 const queryStore = useQueryStore();
-const tabWindowTransfer = useTabWindowTransfer({ canCloseEmptyWindow: () => !settingsPageTabOpen.value && !pluginCenterTabOpen.value && !driverStoreTabOpen.value });
+const tabWindowTransfer = useTabWindowTransfer({ canCloseEmptyWindow: () => !settingsPageTabOpen.value && !pluginCenterTabOpen.value && !driverStoreTabOpen.value && !teamManagementTabOpen.value });
 provide(TAB_WINDOW_TRANSFER, tabWindowTransfer);
 const navigationStore = useNavigationStore();
 const settingsStore = useSettingsStore();
@@ -511,7 +511,8 @@ const authenticated = ref(isDesktop || (startupProps.startupAuthentication?.auth
 const setupRequired = ref(!isDesktop && (startupProps.startupAuthentication?.setup_required ?? false));
 const teamMode = ref(!isDesktop && (startupProps.startupAuthentication?.team_mode ?? false));
 const teamUser = ref<AuthenticatedTeamUser | undefined>(startupProps.startupAuthentication?.user);
-const showTeamManagementDialog = ref(false);
+const teamManagementTabOpen = ref(false);
+const teamManagementActive = ref(false);
 const canManageConnections = computed(() => !teamMode.value || teamUser.value?.role === "admin");
 const { isMaximized: windowMaximized, isFullscreen: windowFullscreen } = useWindowControls();
 // The Rust side injects this flag into the main window only when a compositing manager is
@@ -563,12 +564,13 @@ const pluginCenterTabOpen = ref(false);
 const pluginCenterActive = ref(false);
 const pluginCenterFocus = ref<PluginCenterFocus | null>(null);
 const connectionPluginProvider = ref<PluginCenterFocus | null>(null);
-const settingsReturnSurface = ref<"query" | "driverStore" | "pluginCenter" | "welcome">("welcome");
+const settingsReturnSurface = ref<"query" | "driverStore" | "pluginCenter" | "teamManagement" | "welcome">("welcome");
 const immediateSyncing = ref(false);
 const showDriverStore = computed(() => driverStoreTabOpen.value && driverStoreActive.value);
 const showPluginCenter = computed(() => pluginCenterTabOpen.value && pluginCenterActive.value);
 const showSettingsPage = computed(() => Boolean(settingsPageTabOpen.value && settingsStore.settingsPageActive));
-const isSpecialPageActive = computed(() => !isDetachedWindowContext && (driverStoreActive.value || pluginCenterActive.value || settingsStore.settingsPageActive));
+const showTeamManagement = computed(() => Boolean(teamMode.value && teamManagementTabOpen.value && teamManagementActive.value));
+const isSpecialPageActive = computed(() => !isDetachedWindowContext && (driverStoreActive.value || pluginCenterActive.value || settingsStore.settingsPageActive || teamManagementActive.value));
 const showQuickOpen = ref(false);
 const quickOpenForceContent = ref(false);
 const showTabSwitcher = ref(false);
@@ -1485,6 +1487,8 @@ const specialPageTabs = computed(() => ({
   pluginCenterActive: pluginCenterActive.value,
   driverStoreOpen: driverStoreTabOpen.value,
   driverStoreActive: driverStoreActive.value,
+  teamManagementOpen: teamMode.value && teamManagementTabOpen.value,
+  teamManagementActive: teamMode.value && teamManagementActive.value,
   driverUpdateCount: showDriverStoreUpdateBadge.value,
 }));
 provide(GROUP_TAB_BAR_PORTAL, createGroupTabBarPortal(isSpecialPageActive));
@@ -1535,6 +1539,8 @@ provide(EDITOR_TOOLBAR_ACTIONS, {
   closePluginCenter: closePluginCenterPage,
   activateDriverStore: () => openDriverStorePage(),
   closeDriverStore: closeDriverStorePage,
+  activateTeamManagement: () => openTeamManagementPage(),
+  closeTeamManagement: closeTeamManagementPage,
 });
 
 // Upstream "preview changes" entry: dormant until the group toolbar wires the
@@ -1672,7 +1678,7 @@ function openSettings(initialTab = "appearance", initialSection?: string) {
   settingsInitialSection.value = initialSection;
   settingsNavigationRequestId.value += 1;
   if (!settingsStore.settingsPageActive) {
-    settingsReturnSurface.value = showDriverStore.value ? "driverStore" : showPluginCenter.value ? "pluginCenter" : activeTab.value ? "query" : "welcome";
+    settingsReturnSurface.value = showDriverStore.value ? "driverStore" : showPluginCenter.value ? "pluginCenter" : showTeamManagement.value ? "teamManagement" : activeTab.value ? "query" : "welcome";
   }
   activateSettingsPage();
 }
@@ -1733,13 +1739,14 @@ async function openImmediateSync() {
   });
 }
 
-type MainContentSurface = "query" | "settings" | "driverStore" | "pluginCenter";
+type MainContentSurface = "query" | "settings" | "driverStore" | "pluginCenter" | "teamManagement";
 
 function activateMainContentSurface(surface: MainContentSurface) {
   if (showWebSidebarOverlay.value) setSidebarOpen(false);
   settingsStore.settingsPageActive = surface === "settings";
   driverStoreActive.value = surface === "driverStore";
   pluginCenterActive.value = surface === "pluginCenter";
+  teamManagementActive.value = surface === "teamManagement";
   lastFocusedSidebarSurface.value = false;
 }
 
@@ -1779,6 +1786,10 @@ function activateOpenSpecialPageFallback() {
     activateMainContentSurface("settings");
     return;
   }
+  if (teamManagementTabOpen.value) {
+    activateMainContentSurface("teamManagement");
+    return;
+  }
   if (driverStoreTabOpen.value) {
     activateMainContentSurface("driverStore");
     return;
@@ -1808,12 +1819,20 @@ function finishCloseSettingsPage() {
     activateMainContentSurface("pluginCenter");
     return;
   }
+  if (settingsReturnSurface.value === "teamManagement" && teamManagementTabOpen.value) {
+    activateMainContentSurface("teamManagement");
+    return;
+  }
   if (driverStoreTabOpen.value) {
     activateMainContentSurface("driverStore");
     return;
   }
   if (pluginCenterTabOpen.value) {
     activateMainContentSurface("pluginCenter");
+    return;
+  }
+  if (teamManagementTabOpen.value) {
+    activateMainContentSurface("teamManagement");
     return;
   }
   activateMainContentSurface("query");
@@ -1846,6 +1865,8 @@ function closeDriverStorePage() {
     activateMainContentSurface("pluginCenter");
   } else if (settingsPageTabOpen.value) {
     activateMainContentSurface("settings");
+  } else if (teamManagementTabOpen.value) {
+    activateMainContentSurface("teamManagement");
   } else {
     activateMainContentSurface("query");
   }
@@ -1868,6 +1889,27 @@ function closePluginCenterPage() {
     activateMainContentSurface("driverStore");
   } else if (settingsPageTabOpen.value) {
     activateMainContentSurface("settings");
+  } else if (teamManagementTabOpen.value) {
+    activateMainContentSurface("teamManagement");
+  } else {
+    activateMainContentSurface("query");
+  }
+}
+
+function openTeamManagementPage() {
+  if (!teamMode.value) return;
+  teamManagementTabOpen.value = true;
+  activateMainContentSurface("teamManagement");
+}
+
+function closeTeamManagementPage() {
+  teamManagementTabOpen.value = false;
+  if (settingsPageTabOpen.value) {
+    activateMainContentSurface("settings");
+  } else if (driverStoreTabOpen.value) {
+    activateMainContentSurface("driverStore");
+  } else if (pluginCenterTabOpen.value) {
+    activateMainContentSurface("pluginCenter");
   } else {
     activateMainContentSurface("query");
   }
@@ -5254,6 +5296,7 @@ function focusSearchInAuxiliarySurface(target: Element | null): boolean {
     return focusSearchInput(selector);
   }
   if (showPluginCenter.value) return focusSearchInput("[data-plugin-marketplace-search]");
+  if (showTeamManagement.value) return focusSearchInput("[data-team-audit-search]");
 
   if (showAiPanel.value && target?.closest("[data-ai-assistant-root], [data-ai-conversation-search]")) {
     if (aiAssistantRef.value) return aiAssistantRef.value.focusSearch();
@@ -5330,6 +5373,8 @@ async function closeActiveSurface() {
     closePluginCenterPage();
   } else if (showDriverStore.value) {
     closeDriverStorePage();
+  } else if (showTeamManagement.value) {
+    closeTeamManagementPage();
   } else if (queryStore.activeTabId) {
     if (await queryStore.clearQueryResults(queryStore.activeTabId)) return;
     queryStore.closeTab(queryStore.activeTabId);
@@ -5378,7 +5423,7 @@ async function handleKeydown(e: KeyboardEvent) {
   // normalized plain object keeps that to a cheap cache hit per key press.
   const shortcuts = normalizeShortcutSettings(settingsStore.editorSettings.shortcuts);
   if (showTabSwitcher.value) return;
-  if (isFocusWhereShortcut(e, shortcuts) && !showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value) {
+  if (isFocusWhereShortcut(e, shortcuts) && !showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !showTeamManagement.value) {
     const target = e.target instanceof Element ? e.target : null;
     if (!target?.closest('[role="dialog"], [role="alertdialog"]') && contentAreaRef.value?.focusWhere()) {
       e.preventDefault();
@@ -5386,7 +5431,7 @@ async function handleKeydown(e: KeyboardEvent) {
       return;
     }
   }
-  if (isEditTableStructureShortcut(e, shortcuts) && !showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value) {
+  if (isEditTableStructureShortcut(e, shortcuts) && !showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !showTeamManagement.value) {
     const target = e.target instanceof Element ? e.target : null;
     if (!target?.closest('[role="dialog"], [role="alertdialog"]') && !eventTargetAllowsNativeClipboard(e) && contentAreaRef.value?.openTableStructureEditor?.()) {
       e.preventDefault();
@@ -5490,7 +5535,7 @@ async function handleKeydown(e: KeyboardEvent) {
     contentAreaRef.value?.refreshData();
     return;
   }
-  if (!showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value) {
+  if (!showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !showTeamManagement.value) {
     const target = e.target instanceof Element ? e.target : null;
     const canUseShortcut = !target?.closest('[role="dialog"], [role="alertdialog"], input, textarea, [contenteditable="true"]:not(.cm-content)');
     if (!e.repeat && canUseShortcut && isCommitTransactionShortcut(e, shortcuts) && contentAreaRef.value?.commitTransaction()) {
@@ -5512,7 +5557,7 @@ async function handleKeydown(e: KeyboardEvent) {
   }
   if (isFocusResultGridShortcut(e, shortcuts) || isFocusSqlEditorShortcut(e, shortcuts)) {
     const target = e.target instanceof Element ? e.target : null;
-    if (!showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !target?.closest('[role="dialog"], [role="alertdialog"]')) {
+    if (!showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !showTeamManagement.value && !target?.closest('[role="dialog"], [role="alertdialog"]')) {
       const focused = isFocusResultGridShortcut(e, shortcuts) ? contentAreaRef.value?.focusResultGrid() : contentAreaRef.value?.focusSqlEditor();
       if (focused) {
         e.preventDefault();
@@ -5637,6 +5682,7 @@ async function handleKeydown(e: KeyboardEvent) {
       settingsPageOpen: showSettingsPage.value,
       pluginCenterOpen: showPluginCenter.value,
       driverStoreOpen: showDriverStore.value,
+      teamManagementOpen: showTeamManagement.value,
       activeTabMode: activeTab.value?.mode ?? null,
       saveSqlDialogOpen: showSaveSqlDialog.value,
     });
@@ -5739,7 +5785,7 @@ async function refreshTeamAuthStatus() {
     teamMode.value = data.team_mode === true;
     teamUser.value = data.user;
     if (teamMode.value && (data.user?.mustChangePassword || data.user?.role === "auditor")) {
-      showTeamManagementDialog.value = true;
+      openTeamManagementPage();
     }
   } catch {
     /* ignore transient check failure */
@@ -6035,7 +6081,7 @@ onMounted(async () => {
   window.addEventListener("keydown", handleTabSwitcherKeydownCapture, true);
   window.addEventListener("keydown", handleAuxiliarySearchKeydownCapture, true);
   unregisterCopyActiveResultShortcut = registerCopyActiveResultShortcut(() => ({
-    enabled: !showTabSwitcher.value && activeTab.value?.mode === "query" && !showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !showConnectionDialog.value && (workspaceRendered() || isZenMode.value),
+    enabled: !showTabSwitcher.value && activeTab.value?.mode === "query" && !showSettingsPage.value && !showPluginCenter.value && !showDriverStore.value && !showTeamManagement.value && !showConnectionDialog.value && (workspaceRendered() || isZenMode.value),
     shortcuts: normalizeShortcutSettings(settingsStore.editorSettings.shortcuts),
     copyActiveResult: () => contentAreaRef.value?.copyActiveResult() ?? false,
   }));
@@ -6081,7 +6127,7 @@ onMounted(async () => {
       }
     }
     if (teamMode.value && authenticated.value && (teamUser.value?.mustChangePassword || teamUser.value?.role === "auditor")) {
-      showTeamManagementDialog.value = true;
+      openTeamManagementPage();
     }
     if (needsAuth.value && !authenticated.value) {
       history.replaceState(null, "", webPath("/login"));
@@ -6212,6 +6258,7 @@ onUnmounted(() => {
           :show-driver-store="showDriverStore"
           :show-plugin-center="showPluginCenter"
           :show-settings-page="showSettingsPage"
+          :show-team-management="showTeamManagement"
           :checking-updates="checkingAllUpdates"
           :has-update-available="toolbarHasUpdateAvailable"
           :is-downloading-update="isDownloadingUpdate"
@@ -6231,7 +6278,7 @@ onUnmounted(() => {
           :team-user-label="teamUser?.displayName || teamUser?.username"
           :team-user-role="teamUser?.role"
           @new-connection="handleNewConnectionRequest"
-          @open-team-management="showTeamManagementDialog = true"
+          @open-team-management="openTeamManagementPage"
           @expand-sidebar="setSidebarOpen(true)"
           @new-query="newQuery({ preferredSource: lastFocusedSidebarSurface ? 'sidebar' : undefined })"
           @set-theme-mode="setThemeMode"
@@ -6312,6 +6359,8 @@ onUnmounted(() => {
                 :plugin-center-active="pluginCenterActive"
                 :settings-page-open="settingsPageTabOpen"
                 :settings-page-active="settingsStore.settingsPageActive"
+                :team-management-open="teamMode && teamManagementTabOpen"
+                :team-management-active="teamMode && teamManagementActive"
                 :agent-driver-update-count="toolbarAgentDriverUpdateCount"
                 :detached-drop-target="detachedDropTargetTabId !== null"
                 :can-detach-tabs="isDesktop"
@@ -6320,10 +6369,12 @@ onUnmounted(() => {
                 @activate-driver-store="openDriverStorePage"
                 @activate-plugin-center="openPluginCenterPage(pluginCenterFocus)"
                 @activate-settings-page="activateSettingsPage"
+                @activate-team-management="openTeamManagementPage"
                 @activate-tab="activateQueryTab"
                 @close-driver-store="closeDriverStorePage"
                 @close-plugin-center="closePluginCenterPage"
                 @close-settings-page="closeSettingsPage"
+                @close-team-management="closeTeamManagementPage"
                 @save-tab="handleSaveTab"
                 @discard-tab-close="handleDiscardPendingTabClose"
                 @save-all-tab-close="handleSaveAllPendingTabClose"
@@ -6389,6 +6440,16 @@ onUnmounted(() => {
                   @ai-config-deep-link-handled="settingsAiConfigDraft = null"
                   @logout="handleWebLogout"
                 />
+                <TeamManagementPage
+                  v-if="teamMode && teamManagementTabOpen"
+                  v-show="teamManagementActive"
+                  class="flex-1 min-h-0"
+                  :open="teamManagementTabOpen"
+                  :active="teamManagementActive"
+                  :current-user="teamUser"
+                  @grants-changed="handleTeamGrantsChanged"
+                  @password-changed="refreshTeamAuthStatus"
+                />
               </AppTabBar>
               <DetachedTabHeader
                 v-if="isDetachedWindowContext && activeTab"
@@ -6416,7 +6477,7 @@ onUnmounted(() => {
                 </DialogContent>
               </Dialog>
               <div
-                v-show="!driverStoreActive && !pluginCenterActive && !settingsStore.settingsPageActive"
+                v-show="!driverStoreActive && !pluginCenterActive && !settingsStore.settingsPageActive && !teamManagementActive"
                 class="flex min-h-0 min-w-0 flex-1"
                 :class="activeTab?.mode === 'plugin-workbench' && isVerticalTabPlacement ? (settingsStore.editorSettings.tabPlacement === 'right' ? 'flex-row-reverse' : 'flex-row') : 'flex-col'"
               >
@@ -6436,7 +6497,7 @@ onUnmounted(() => {
                     @start-resize="startTabBarResize"
                     @toggle-collapse="toggleTabBarCollapsed"
                     :active-tab="activeTab ?? undefined"
-                    :show-tab-navigation="queryStore.tabs.length > 0 || settingsPageTabOpen || driverStoreTabOpen || pluginCenterTabOpen"
+                    :show-tab-navigation="queryStore.tabs.length > 0 || settingsPageTabOpen || driverStoreTabOpen || pluginCenterTabOpen || (teamMode && teamManagementTabOpen)"
                     :active-connection="activeConnection"
                     :tab-bar-width="tabBarWidth"
                     :tab-bar-collapsed="tabBarCollapsed"
@@ -6827,7 +6888,6 @@ onUnmounted(() => {
         <QuickOpenDialog :open="showQuickOpen" :initial-content-mode="quickOpenForceContent" @update:open="showQuickOpen = $event" @select="handleQuickOpenSelect" />
         <OracleTypeManagementDialog v-if="oracleTypeManagementRequest" />
         <RecentClosedTabsDialog v-if="showRecentTables" v-model:open="showRecentTables" tables-only />
-        <TeamManagementDialog v-if="teamMode && showTeamManagementDialog" v-model:open="showTeamManagementDialog" :current-user="teamUser" @grants-changed="handleTeamGrantsChanged" @password-changed="refreshTeamAuthStatus" />
         <TabSwitcherDialog
           :open="showTabSwitcher"
           :tabs="tabSwitcherTabs"

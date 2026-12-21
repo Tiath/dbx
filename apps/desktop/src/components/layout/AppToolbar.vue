@@ -87,6 +87,7 @@ const props = defineProps<{
   showDriverStore: boolean;
   showPluginCenter: boolean;
   showSettingsPage: boolean;
+  showTeamManagement?: boolean;
   checkingUpdates: boolean;
   updateVersion?: string;
   hasUpdateAvailable: boolean;
@@ -1370,10 +1371,11 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
       </Tooltip></template
     >
 
-    <Button v-if="teamMode" data-toolbar-item="teamManagement" variant="ghost" size="sm" class="h-7 shrink-0 px-2 text-xs gap-1.5" @click="emit('open-team-management')">
-      <Shield class="h-3.5 w-3.5 text-primary shrink-0" />
+    <Button v-if="teamMode" data-toolbar-item="teamManagement" variant="ghost" size="sm" class="toolbar-action-button relative h-7 shrink-0 px-2 text-xs gap-1.5" :class="{ 'toolbar-action-button--active bg-accent': showTeamManagement }" @click="emit('open-team-management')">
+      <Shield class="toolbar-action-icon h-3.5 w-3.5 text-primary shrink-0" :class="{ 'toolbar-action-icon--active': showTeamManagement }" />
       <span class="max-w-[120px] truncate font-medium">{{ teamUserLabel || "Team" }}</span>
       <span v-if="teamUserRole" class="rounded px-1.5 py-0.5 text-[10px] uppercase font-semibold" :class="teamRoleBadgeClass(teamUserRole)">{{ teamUserRole }}</span>
+      <span v-if="showTeamManagement" class="toolbar-panel-status" aria-hidden="true" />
     </Button>
 
     <WindowControls v-if="showControls" :is-maximized="isMaximized" @minimize="minimize" @toggle-maximize="toggleMaximize" @close="close" />

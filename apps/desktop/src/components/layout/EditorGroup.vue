@@ -219,6 +219,8 @@ const groupExecutableSqlMayContainDml = computed(() => mayContainDmlStatement(gr
         @close-plugin-center="toolbar.closePluginCenter()"
         @activate-driver-store="toolbar.activateDriverStore()"
         @close-driver-store="toolbar.closeDriverStore()"
+        @activate-team-management="toolbar.activateTeamManagement()"
+        @close-team-management="toolbar.closeTeamManagement()"
         @save-all-tabs="toolbar.saveAllTabs()"
       />
     </Teleport>
