@@ -153,7 +153,7 @@ fn ai_provider_from_key(provider: &str) -> Result<AiProvider, AppError> {
 const REDACTED_AI_SECRET: &str = "********";
 
 fn is_non_admin_team_principal() -> bool {
-    dbx_core::team::current_team_principal().is_some_and(|principal| !principal.role.is_admin())
+    dbx_core::team::current_principal().is_some_and(|principal| !principal.role.is_admin())
 }
 
 fn redact_ai_config_for_member(config: &mut AiConfig) {
