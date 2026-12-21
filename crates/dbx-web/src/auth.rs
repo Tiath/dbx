@@ -688,15 +688,6 @@ pub async fn auth_middleware(
         if !allowed_route {
             let reason =
                 format!("Role '{}' is not allowed to call '{} {}'", principal.role.as_str(), req.method(), suffix);
-            let _ = team.audit.record_management_event(
-                &principal,
-                AuditCategory::Management,
-                "HTTP:FORBIDDEN",
-                &reason,
-                AuditDecision::Denied,
-                AuditStatus::Denied,
-                Some(&reason),
-            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({

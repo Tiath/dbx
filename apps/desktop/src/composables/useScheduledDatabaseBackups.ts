@@ -5,6 +5,7 @@ import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
 import { readDatabaseBackupRuns, readDatabaseBackupSchedules, type DatabaseBackupExecutionConfig, type DatabaseBackupRun, type DatabaseBackupSchedule } from "@/lib/backup/scheduledDatabaseBackup";
 import type { DatabaseBackupSnapshot } from "@/lib/backup/backgroundDatabaseBackup";
 import { useExportTracker } from "@/composables/useExportTracker";
+import { useSettingsStore } from "@/stores/settingsStore";
 
 const schedules = ref<DatabaseBackupSchedule[]>([]);
 const runs = ref<DatabaseBackupRun[]>([]);
@@ -63,6 +64,7 @@ export function useScheduledDatabaseBackups(_options: { scheduler?: boolean } = 
   }
 
   async function refresh() {
+    if (!isTauriRuntime() && !useSettingsStore().canManageServerAdmin) return;
     if (refreshing) return refreshing;
     refreshing = (async () => {
       try {

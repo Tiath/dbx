@@ -104,7 +104,9 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 | "saved-sql"
                 | "history"
                 | "task-runs"
+                | "events"
         ) || path.starts_with("changelog/releases/")
+            || path.starts_with("events/")
             || path.starts_with("agents/installed/")
             || path.starts_with("saved-sql/")
             || path.starts_with("history/")
