@@ -514,6 +514,18 @@ const teamUser = ref<AuthenticatedTeamUser | undefined>(startupProps.startupAuth
 const teamManagementTabOpen = ref(false);
 const teamManagementActive = ref(false);
 const canManageConnections = computed(() => !teamMode.value || teamUser.value?.role === "admin");
+const ADMIN_ONLY_SETTINGS_TABS = new Set(["backups", "tunnels", "sync", "ai", "mcp", "updates", "security"]);
+watch(
+  canManageConnections,
+  (allowed) => {
+    settingsStore.canManageServerAdmin = allowed;
+    if (!allowed) {
+      if (driverStoreTabOpen.value) closeDriverStorePage();
+      if (pluginCenterTabOpen.value) closePluginCenterPage();
+    }
+  },
+  { immediate: true },
+);
 const { isMaximized: windowMaximized, isFullscreen: windowFullscreen } = useWindowControls();
 // The Rust side injects this flag into the main window only when a compositing manager is
 // running (see create_linux_main_window); detached-tab and plugin windows never get it.
@@ -1674,8 +1686,9 @@ function toggleTabBarCollapsed() {
 }
 
 function openSettings(initialTab = "appearance", initialSection?: string) {
-  settingsInitialTab.value = initialTab;
-  settingsInitialSection.value = initialSection;
+  const resolvedTab = !canManageConnections.value && ADMIN_ONLY_SETTINGS_TABS.has(initialTab) ? "appearance" : initialTab;
+  settingsInitialTab.value = resolvedTab;
+  settingsInitialSection.value = resolvedTab === initialTab ? initialSection : undefined;
   settingsNavigationRequestId.value += 1;
   if (!settingsStore.settingsPageActive) {
     settingsReturnSurface.value = showDriverStore.value ? "driverStore" : showPluginCenter.value ? "pluginCenter" : showTeamManagement.value ? "teamManagement" : activeTab.value ? "query" : "welcome";
@@ -1699,6 +1712,7 @@ async function runImmediateFileSnapshotUpload(upload: (includeSecrets: boolean) 
 }
 
 async function openImmediateSync() {
+  if (!canManageConnections.value) return;
   const syncMethod = readSyncMethod();
   if (syncMethod === "snippet" || syncMethod === "local") {
     openSettings("sync", syncMethod === "snippet" ? "sync-snippet" : "sync-local");
@@ -1841,6 +1855,7 @@ function finishCloseSettingsPage() {
 const driverStoreFocus = ref<DriverStoreFocus | null>(null);
 
 function openDriverStorePage(target?: DriverStoreTab | DriverStoreFocus | null) {
+  if (!canManageConnections.value) return;
   if (typeof target === "string") {
     driverStoreActiveTab.value = target;
     driverStoreFocus.value = null;
@@ -1875,6 +1890,7 @@ function closeDriverStorePage() {
 }
 
 function openPluginCenterPage(focus?: PluginCenterFocus | null) {
+  if (!canManageConnections.value) return;
   pluginCenterFocus.value = focus ?? null;
   pluginCenterTabOpen.value = true;
   activateMainContentSurface("pluginCenter");
@@ -1920,7 +1936,7 @@ function openPluginConnectionDialog(pluginId: string, providerId: string) {
   showConnectionDialog.value = true;
 }
 async function checkAllUpdates() {
-  if (manualCheckingAllUpdates.value || componentUpdates.updating.value) return;
+  if (!canManageConnections.value || manualCheckingAllUpdates.value || componentUpdates.updating.value) return;
   manualCheckingAllUpdates.value = true;
   const startedAt = Date.now();
   try {
@@ -1941,6 +1957,7 @@ function openDriverStoreFromUpdate(target?: DriverStoreTab) {
 }
 
 function handleToolbarUpdateClick() {
+  if (!canManageConnections.value) return;
   showUpdateDialog.value = true;
   void checkAllUpdates();
 }

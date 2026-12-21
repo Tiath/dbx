@@ -154,7 +154,8 @@ const orderedToolbarKeys = computed(() => ({
 }));
 watch(orderedToolbarKeys, resetToolbarMeasurement, { deep: true });
 const webLogoPosition = computed(() => settingsStore.editorSettings.webLogoPosition ?? "left");
-const showToolbarUpdateEntry = computed(() => toolbarItems.value.checkUpdates);
+const canManageAdminModules = computed(() => props.canManageConnections !== false);
+const showToolbarUpdateEntry = computed(() => canManageAdminModules.value && toolbarItems.value.checkUpdates);
 const { isMac, isDesktop, showControls, isMaximized, isFullscreen, isAlwaysOnTop, minimize, toggleMaximize, toggleAlwaysOnTop, close } = useWindowControls();
 const useWindowsToolbarDrag = isDesktop && isWindows();
 const nativeToolbarDragRegion = useWindowsToolbarDrag ? undefined : "";
@@ -229,7 +230,7 @@ const updateTooltip = computed(() => {
 const sidebarExpandTooltip = computed(() => formatShortcutTooltip(t("sidebar.expand"), settingsStore.editorSettings.shortcuts.toggleSidebar));
 const newQueryTooltip = computed(() => formatShortcutTooltip(t("toolbar.newQuery"), settingsStore.editorSettings.shortcuts.newQuery));
 const aiTooltip = computed(() => formatShortcutTooltip("AI", settingsStore.editorSettings.shortcuts.toggleAiPanel));
-const settingsTooltip = computed(() => (props.hasMcpUpdateAvailable ? t("toolbar.mcpUpdateAvailable") : formatShortcutTooltip(t("settings.title"), settingsStore.editorSettings.shortcuts.openSettings)));
+const settingsTooltip = computed(() => (canManageAdminModules.value && props.hasMcpUpdateAvailable ? t("toolbar.mcpUpdateAvailable") : formatShortcutTooltip(t("settings.title"), settingsStore.editorSettings.shortcuts.openSettings)));
 
 const sqlLibrarySaveFeedbackActive = ref(false);
 const SQL_LIBRARY_BOOKMARK_PATH = "M10 2 L10 10 L13 7 L16 10 L16 2";
@@ -396,7 +397,7 @@ const collapsibleRightItemDefs = computed(() => {
     disabled: boolean;
   }
   const items: ItemDef[] = [];
-  if (toolbarItems.value.immediateSync) {
+  if (canManageAdminModules.value && toolbarItems.value.immediateSync) {
     items.push({
       key: "immediateSync",
       label: t("toolbar.immediateSync"),
@@ -849,7 +850,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: !props.hasConnections,
     });
   }
-  if (includeVisiblePrimaryItems || !toolbarItems.value.driverManager) {
+  if (canManageAdminModules.value && (includeVisiblePrimaryItems || !toolbarItems.value.driverManager)) {
     items.push({
       value: "driver-store",
       label: props.agentDriverUpdateCount > 0 ? `${t("toolbar.driverManager")} (${props.agentDriverUpdateCount})` : t("toolbar.driverManager"),
@@ -858,7 +859,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: false,
     });
   }
-  if (includeVisiblePrimaryItems || !toolbarItems.value.pluginCenter) {
+  if (canManageAdminModules.value && (includeVisiblePrimaryItems || !toolbarItems.value.pluginCenter)) {
     items.push({ value: "plugin-center", label: t("toolbar.pluginCenter"), icon: PlugZap, action: () => emit("open-plugin-center"), disabled: false });
   }
   if (toolbarItems.value.sqlFile) {
@@ -888,7 +889,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: !props.hasConnections,
     });
   }
-  if (toolbarItems.value.databaseBackups !== false) {
+  if (canManageAdminModules.value && toolbarItems.value.databaseBackups !== false) {
     items.push({
       value: "database-backups",
       label: t("databaseBackup.title"),
@@ -897,7 +898,7 @@ function buildToolbarMenuItems(includeVisiblePrimaryItems: boolean): ToolbarMenu
       disabled: false,
     });
   }
-  if (toolbarItems.value.mcpSettings !== false) {
+  if (canManageAdminModules.value && toolbarItems.value.mcpSettings !== false) {
     items.push({
       value: "mcp-settings",
       label: t("settings.openMcpSettings"),
@@ -1039,14 +1040,20 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
         <ArrowLeftRight class="h-3.5 w-3.5" />
         <span :class="toolbarTextLabelClass">{{ t("transfer.dataTransfer") }}</span>
       </Button>
-      <Button data-toolbar-item="driverManager" v-if="toolbarKey === 'driverManager' && !toolbarCollapsed && toolbarItems.driverManager" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'bg-accent': showDriverStore }]" @click="emit('open-driver-store')">
+      <Button data-toolbar-item="driverManager" v-if="toolbarKey === 'driverManager' && !toolbarCollapsed && canManageAdminModules && toolbarItems.driverManager" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'bg-accent': showDriverStore }]" @click="emit('open-driver-store')">
         <Package class="h-3.5 w-3.5" />
         <span :class="toolbarTextLabelClass">{{ t("toolbar.driverManager") }}</span>
         <!-- 小圆点仅提示"有可更新驱动"，具体数量交给对话框内标签页红点展示，避免工具栏长期挂红数字。 -->
         <span v-if="agentDriverUpdateCount > 0" class="ml-0.5 inline-block h-2 w-2 rounded-full bg-red-500" :aria-label="t('toolbar.updatableDriverCount')" :title="t('toolbar.updatableDriverCount')" />
       </Button>
-      <div data-toolbar-item="pluginCenter" v-if="toolbarKey === 'pluginCenter' && !toolbarCollapsed && (toolbarItems.pluginCenter || showPluginCenterShortcuts)" :ref="setPluginCenterGroup" class="flex shrink-0 items-center rounded-md" :class="{ 'bg-accent': showPluginCenter }">
-        <Button v-if="toolbarItems.pluginCenter" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'rounded-r-none': showPluginCenterShortcuts }]" @click="emit('open-plugin-center')">
+      <div
+        data-toolbar-item="pluginCenter"
+        v-if="toolbarKey === 'pluginCenter' && !toolbarCollapsed && ((canManageAdminModules && toolbarItems.pluginCenter) || showPluginCenterShortcuts)"
+        :ref="setPluginCenterGroup"
+        class="flex shrink-0 items-center rounded-md"
+        :class="{ 'bg-accent': showPluginCenter }"
+      >
+        <Button v-if="canManageAdminModules && toolbarItems.pluginCenter" variant="ghost" size="sm" :class="[toolbarTextButtonClass, { 'rounded-r-none': showPluginCenterShortcuts }]" @click="emit('open-plugin-center')">
           <PlugZap class="h-3.5 w-3.5" />
           <span :class="toolbarTextLabelClass">{{ t("toolbar.pluginCenter") }}</span>
         </Button>
@@ -1147,7 +1154,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
             <TooltipContent>{{ updateTooltip }}</TooltipContent>
           </Tooltip>
         </template>
-        <Tooltip v-if="toolbarKey === 'immediateSync' && toolbarItems.immediateSync">
+        <Tooltip v-if="toolbarKey === 'immediateSync' && canManageAdminModules && toolbarItems.immediateSync">
           <TooltipTrigger as-child>
             <Button
               data-toolbar-item="immediateSync"
@@ -1356,7 +1363,7 @@ function setSqlLibraryMorphToBookmarkRef(el: unknown): void {
           >
             <Settings class="toolbar-action-icon h-4 w-4" :class="{ 'toolbar-action-icon--active': showSettingsPage }" />
             <span v-if="showSettingsPage" class="toolbar-panel-status" aria-hidden="true" />
-            <span v-if="hasMcpUpdateAvailable" class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-background" :aria-label="t('toolbar.mcpUpdateAvailable')" :title="t('toolbar.mcpUpdateAvailable')" />
+            <span v-if="canManageAdminModules && hasMcpUpdateAvailable" class="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-background" :aria-label="t('toolbar.mcpUpdateAvailable')" :title="t('toolbar.mcpUpdateAvailable')" />
           </Button>
         </TooltipTrigger>
         <TooltipContent>{{ settingsTooltip }}</TooltipContent>

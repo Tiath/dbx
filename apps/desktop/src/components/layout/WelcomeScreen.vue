@@ -243,7 +243,7 @@ function welcomeConnectionSubtitle(connection: ConnectionConfig): string {
       </div>
 
       <!-- MCP Integration Hint -->
-      <div class="min-w-0 overflow-hidden rounded-lg border bg-muted/10 px-5 py-4">
+      <div v-if="canManageConnections" class="min-w-0 overflow-hidden rounded-lg border bg-muted/10 px-5 py-4">
         <div class="flex min-w-0 items-start gap-3">
           <Sparkles class="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
           <div class="min-w-0 flex-1">

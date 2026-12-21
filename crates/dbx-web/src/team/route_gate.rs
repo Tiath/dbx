@@ -81,19 +81,13 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 | "app-settings/desktop"
                 | "app-settings/security"
                 | "app-settings/pinned-tree-node-ids"
-                | "app-settings/web-login-captcha"
                 | "app-settings/max-agent-turns"
                 | "app-settings/history-retention-limit"
-                | "app-settings/mcp-history-retention-limit"
                 | "app-settings/max-retries"
                 | "app-settings/sql-file-upload-max-bytes"
-                | "app-settings/mcp-policy"
-                | "app-settings/mcp-http-status"
                 | "plugins"
                 | "plugins/active"
                 | "plugins/events"
-                | "plugins/trusted-keys"
-                | "plugins/repositories"
                 | "agents/installed"
                 | "agents/installed-local"
                 | "jdbc/drivers"
@@ -101,7 +95,6 @@ pub fn classify_api_route(method: &Method, suffix: &str) -> Option<RouteCapabili
                 | "connection/list"
                 | "connection/liveness-events"
                 | "connection/idle-closed-events"
-                | "update/check"
                 | "ai/config"
                 | "ai/configs"
                 | "ai/provider-configs"
@@ -284,6 +277,11 @@ mod tests {
             (Method::POST, "jdbc/plugin/install"),
             (Method::POST, "agents/install"),
             (Method::GET, "ssh/config-hosts"),
+            (Method::GET, "app-settings/mcp-http-status"),
+            (Method::GET, "app-settings/mcp-policy"),
+            (Method::GET, "app-settings/web-login-captcha"),
+            (Method::GET, "plugins/repositories"),
+            (Method::GET, "update/check"),
             (Method::POST, "team/users"),
             (Method::POST, "team/grants"),
         ];

@@ -1231,8 +1231,15 @@ function toggleToolbarMenuPin(key: ToolbarMenuItemKey) {
   const pinned = editToolbarItems.value.pinnedMenuItems;
   editToolbarItems.value.pinnedMenuItems = pinned.includes(key) ? pinned.filter((item) => item !== key) : [...pinned, key];
 }
+const ADMIN_ONLY_SETTINGS_CATEGORIES = new Set<SettingsCategory>(["backups", "tunnels", "sync", "ai", "mcp", "updates", "security"]);
+const ADMIN_ONLY_TOOLBAR_KEYS = new Set<ToolbarItemKey>(["newConnection", "driverManager", "pluginCenter", "databaseBackups", "mcpSettings", "checkUpdates", "immediateSync"]);
+const canManageServerSettings = computed(() => settingsStore.canManageServerAdmin);
+function resolveAllowedSettingsCategory(tab?: string): SettingsCategory {
+  const resolved = resolveSettingsCategory(tab);
+  return !canManageServerSettings.value && ADMIN_ONLY_SETTINGS_CATEGORIES.has(resolved) ? "appearance" : resolved;
+}
 // Desktop-only toolbar buttons (always-on-top) can never render in the Web build, so their switches stay out of the Web settings dialog.
-const toolbarVisibilityItems = computed(() => visibleToolbarVisibilityItems(TOOLBAR_VISIBILITY_ITEMS, isWeb));
+const toolbarVisibilityItems = computed(() => visibleToolbarVisibilityItems(TOOLBAR_VISIBILITY_ITEMS, isWeb).filter((item) => canManageServerSettings.value || !ADMIN_ONLY_TOOLBAR_KEYS.has(item.key)));
 const systemFonts = ref<string[]>([]);
 const systemFontsLoading = ref(false);
 const systemFontsLoaded = ref(false);
@@ -4389,23 +4396,25 @@ const appSupportInfoRows = computed(() => {
     return { ...row, tooltip: details.join("\n") };
   });
 });
-const settingsCategoryNav = computed<{ value: SettingsCategory; label: string }[]>(() => [
-  { value: "appearance", label: t("settings.appearanceTab") },
-  { value: "editor", label: t("settings.editorTab") },
-  { value: "formatter", label: t("settings.sqlFormatterTab") },
-  { value: "navigation", label: t("settings.navigationTab") },
-  { value: "data", label: t("settings.dataTab") },
-  { value: "backups" as const, label: t("databaseBackup.title") },
-  { value: "tunnels", label: t("settings.tunnelsTab") },
-  { value: "shortcuts", label: t("settings.shortcutsTab") },
-  { value: "snippets", label: t("settings.snippetsTab") },
-  { value: "sync", label: t("settings.syncTab") },
-  { value: "ai", label: t("settings.aiTab") },
-  { value: "mcp" as const, label: t("settings.mcpTab") },
-  { value: "updates" as const, label: t("settings.updatesTab") },
-  ...(isWeb ? [{ value: "security" as const, label: t("settings.securityTab") }] : []),
-  { value: "about", label: t("settings.aboutTab") },
-]);
+const settingsCategoryNav = computed<{ value: SettingsCategory; label: string }[]>(() =>
+  [
+    { value: "appearance" as const, label: t("settings.appearanceTab") },
+    { value: "editor" as const, label: t("settings.editorTab") },
+    { value: "formatter" as const, label: t("settings.sqlFormatterTab") },
+    { value: "navigation" as const, label: t("settings.navigationTab") },
+    { value: "data" as const, label: t("settings.dataTab") },
+    { value: "backups" as const, label: t("databaseBackup.title") },
+    { value: "tunnels" as const, label: t("settings.tunnelsTab") },
+    { value: "shortcuts" as const, label: t("settings.shortcutsTab") },
+    { value: "snippets" as const, label: t("settings.snippetsTab") },
+    { value: "sync" as const, label: t("settings.syncTab") },
+    { value: "ai" as const, label: t("settings.aiTab") },
+    { value: "mcp" as const, label: t("settings.mcpTab") },
+    { value: "updates" as const, label: t("settings.updatesTab") },
+    ...(isWeb ? [{ value: "security" as const, label: t("settings.securityTab") }] : []),
+    { value: "about" as const, label: t("settings.aboutTab") },
+  ].filter((category) => canManageServerSettings.value || !ADMIN_ONLY_SETTINGS_CATEGORIES.has(category.value)),
+);
 const settingsTabsWithApplyFooter = new Set<SettingsCategory>(["editor", "formatter", "appearance", "navigation", "data", "shortcuts", "snippets", "updates"]);
 
 function hasSettingsApplyFooter(value: SettingsCategory): boolean {
@@ -6993,30 +7002,34 @@ watch(
       mcpPolicyLoadError.value = "";
       aiConfigListMode.value = "list";
       aiEditConfigId.value = null;
-      activeSettingsTab.value = resolveSettingsCategory(props.initialTab);
+      activeSettingsTab.value = resolveAllowedSettingsCategory(props.initialTab);
       passwordMessage.value = "";
       oldPassword.value = "";
       newPassword.value = "";
       confirmNewPassword.value = "";
-      try {
-        await settingsStore.initMcpGlobalPolicy(true);
-        if (!settingsStore.mcpGlobalPolicy.configured && localStorage.getItem(MCP_READONLY_STORAGE_KEY) === "true") {
-          await settingsStore.updateMcpGlobalPolicy({ readOnly: true });
+      if (canManageServerSettings.value) {
+        try {
+          await settingsStore.initMcpGlobalPolicy(true);
+          if (!settingsStore.mcpGlobalPolicy.configured && localStorage.getItem(MCP_READONLY_STORAGE_KEY) === "true") {
+            await settingsStore.updateMcpGlobalPolicy({ readOnly: true });
+          }
+          if (settingsStore.mcpGlobalPolicy.configured) localStorage.removeItem(MCP_READONLY_STORAGE_KEY);
+          localStorage.removeItem(MCP_SCOPE_CONNECTION_STORAGE_KEY);
+          syncMcpPolicyBaseline(settingsStore.mcpGlobalPolicy);
+          await loadMcpPluginScopeContext();
+          await loadMcpHttpSettings();
+        } catch (e: any) {
+          mcpPolicyLoadError.value = e?.message || String(e);
+          toast(
+            t("settings.mcpPolicyLoadFailed", {
+              error: mcpPolicyLoadError.value,
+            }),
+            5000,
+          );
+        } finally {
+          mcpPolicyLoading.value = false;
         }
-        if (settingsStore.mcpGlobalPolicy.configured) localStorage.removeItem(MCP_READONLY_STORAGE_KEY);
-        localStorage.removeItem(MCP_SCOPE_CONNECTION_STORAGE_KEY);
-        syncMcpPolicyBaseline(settingsStore.mcpGlobalPolicy);
-        await loadMcpPluginScopeContext();
-        await loadMcpHttpSettings();
-      } catch (e: any) {
-        mcpPolicyLoadError.value = e?.message || String(e);
-        toast(
-          t("settings.mcpPolicyLoadFailed", {
-            error: mcpPolicyLoadError.value,
-          }),
-          5000,
-        );
-      } finally {
+      } else {
         mcpPolicyLoading.value = false;
       }
       await settingsStore.initAiConfigs();
@@ -7040,15 +7053,19 @@ watch(
       snippetPassphrase.value = "";
       webdavSecretsPassphrase.value = "";
       s3SecretAccessKey.value = "";
-      syncSnippetPreferences();
-      await refreshWebDavPasswordStatus();
-      await refreshS3SecretStatus();
-      await refreshWebDavSyncSecretsStatus();
-      await refreshSnippetTokenStatus();
-      await refreshSnippetPassphraseStatus();
-      await refreshSnippetSyncSettings();
-      syncAiEditState();
-      await applyPendingAiConfigDeepLinkDraft();
+      if (canManageServerSettings.value) {
+        syncSnippetPreferences();
+        await refreshWebDavPasswordStatus();
+        await refreshS3SecretStatus();
+        await refreshWebDavSyncSecretsStatus();
+        await refreshSnippetTokenStatus();
+        await refreshSnippetPassphraseStatus();
+        await refreshSnippetSyncSettings();
+        syncAiEditState();
+        await applyPendingAiConfigDeepLinkDraft();
+      } else {
+        snippetSyncSettingsLoading.value = false;
+      }
       if (!isWeb && activeSettingsTab.value === "mcp") void refreshMcpStatus();
       if (!isWeb && activeSettingsTab.value === "ai" && aiIsCliProvider.value) void ensureCliMcpStatus();
       if (activeSettingsTab.value === "about") void refreshAppSupportInfo();
@@ -7074,7 +7091,7 @@ watch(
   () => props.initialTab,
   (tab) => {
     if (!settingsVisible.value || !tab) return;
-    activeSettingsTab.value = resolveSettingsCategory(tab);
+    activeSettingsTab.value = resolveAllowedSettingsCategory(tab);
     void scrollToInitialSettingsSection();
   },
 );
@@ -7083,10 +7100,16 @@ watch(
   () => props.navigationRequestId,
   () => {
     if (!settingsVisible.value || !props.initialTab) return;
-    activeSettingsTab.value = resolveSettingsCategory(props.initialTab);
+    activeSettingsTab.value = resolveAllowedSettingsCategory(props.initialTab);
     void scrollToInitialSettingsSection();
   },
 );
+
+watch(canManageServerSettings, (allowed) => {
+  if (!allowed && ADMIN_ONLY_SETTINGS_CATEGORIES.has(activeSettingsTab.value)) {
+    activeSettingsTab.value = "appearance";
+  }
+});
 
 watch(
   () => props.aiConfigRequestId,

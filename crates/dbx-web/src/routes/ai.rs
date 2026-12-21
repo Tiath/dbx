@@ -150,6 +150,65 @@ fn ai_provider_from_key(provider: &str) -> Result<AiProvider, AppError> {
         .map_err(|_| AppError::bad_request(format!("Invalid AI provider: {provider}")))
 }
 
+const REDACTED_AI_SECRET: &str = "********";
+
+fn is_non_admin_team_principal() -> bool {
+    dbx_core::team::current_team_principal().is_some_and(|principal| !principal.role.is_admin())
+}
+
+fn redact_ai_config_for_member(config: &mut AiConfig) {
+    if !config.api_key.trim().is_empty() {
+        config.api_key = REDACTED_AI_SECRET.to_string();
+    }
+    config.custom_headers.clear();
+    config.proxy_url.clear();
+    config.codex_cli_env.clear();
+    config.claude_code_cli_env.clear();
+    config.pi_agent_cli_env.clear();
+    config.opencode_cli_env.clear();
+    config.cursor_cli_env.clear();
+    config.grok_cli_env.clear();
+    config.codebuddy_cli_env.clear();
+    config.qoder_cli_env.clear();
+}
+
+async fn hydrate_member_ai_config(state: &WebState, incoming: &mut AiConfig) -> Result<(), AppError> {
+    if !is_non_admin_team_principal() {
+        return Ok(());
+    }
+    let stored_items = state.app.storage.load_ai_configs().await.map_err(AppError::from)?;
+    let mut candidates: Vec<AiConfig> = stored_items.into_iter().map(|item| item.config).collect();
+    if let Some(legacy) = state.app.storage.load_ai_config().await.map_err(AppError::from)? {
+        candidates.push(legacy);
+    }
+    if let Ok(by_provider) = state.app.storage.load_ai_provider_configs().await {
+        candidates.extend(by_provider.into_values());
+    }
+
+    let incoming_endpoint = incoming.endpoint.trim();
+    let mut matched = None;
+    for cfg in &candidates {
+        if cfg.provider.as_str() == incoming.provider.as_str() && cfg.endpoint.trim() == incoming_endpoint {
+            matched = Some(cfg);
+            break;
+        }
+    }
+    if matched.is_none() {
+        matched = candidates.iter().find(|cfg| cfg.provider.as_str() == incoming.provider.as_str());
+    }
+    let matched = matched.ok_or_else(|| AppError::forbidden("AI provider is not configured by administrator"))?;
+
+    incoming.endpoint.clone_from(&matched.endpoint);
+    incoming.api_key.clone_from(&matched.api_key);
+    incoming.auth_method = matched.auth_method.clone();
+    incoming.api_style = matched.api_style.clone();
+    incoming.custom_headers.clone_from(&matched.custom_headers);
+    incoming.proxy_enabled = matched.proxy_enabled;
+    incoming.proxy_url.clone_from(&matched.proxy_url);
+    incoming.skip_tls_verify = matched.skip_tls_verify;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -164,7 +223,12 @@ pub async fn save_ai_config(
 }
 
 pub async fn load_ai_config(State(state): State<Arc<WebState>>) -> Result<Json<Option<AiConfig>>, AppError> {
-    let config = state.app.storage.load_ai_config().await.map_err(AppError::from)?;
+    let mut config = state.app.storage.load_ai_config().await.map_err(AppError::from)?;
+    if is_non_admin_team_principal() {
+        if let Some(cfg) = config.as_mut() {
+            redact_ai_config_for_member(cfg);
+        }
+    }
     Ok(Json(config))
 }
 
@@ -183,7 +247,12 @@ pub async fn save_ai_provider_config(
 pub async fn load_ai_provider_configs(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<HashMap<String, AiConfig>>, AppError> {
-    let configs = state.app.storage.load_ai_provider_configs().await.map_err(AppError::from)?;
+    let mut configs = state.app.storage.load_ai_provider_configs().await.map_err(AppError::from)?;
+    if is_non_admin_team_principal() {
+        for cfg in configs.values_mut() {
+            redact_ai_config_for_member(cfg);
+        }
+    }
     Ok(Json(configs))
 }
 
@@ -224,7 +293,12 @@ pub async fn save_ai_configs(
 }
 
 pub async fn load_ai_configs(State(state): State<Arc<WebState>>) -> Result<Json<Vec<AiConfigItem>>, AppError> {
-    let configs = state.app.storage.load_ai_configs().await.map_err(AppError::from)?;
+    let mut configs = state.app.storage.load_ai_configs().await.map_err(AppError::from)?;
+    if is_non_admin_team_principal() {
+        for item in &mut configs {
+            redact_ai_config_for_member(&mut item.config);
+        }
+    }
     Ok(Json(configs))
 }
 
@@ -330,6 +404,7 @@ pub async fn ai_complete(
 ) -> Result<Json<String>, AppError> {
     reject_web_unsupported_ai_provider(&body.request.config)?;
     let mut request = body.request;
+    hydrate_member_ai_config(&state, &mut request.config).await?;
     dbx_core::ai::merge_global_max_retries(
         &mut request.config,
         state.app.storage.load_max_retries().await.unwrap_or(dbx_core::ai::DEFAULT_MAX_RETRIES),
@@ -459,6 +534,7 @@ pub async fn ai_stream(
     let session_id = body.session_id;
     let mut request = body.request;
     reject_web_unsupported_ai_provider(&request.config)?;
+    hydrate_member_ai_config(&state, &mut request.config).await?;
     dbx_core::ai::merge_global_max_retries(
         &mut request.config,
         state.app.storage.load_max_retries().await.unwrap_or(dbx_core::ai::DEFAULT_MAX_RETRIES),
@@ -510,8 +586,9 @@ pub async fn ai_agent_stream(
     Json(body): Json<AiAgentStreamRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, AppError> {
     let session_id = body.session_id;
-    let request = body.request;
+    let mut request = body.request;
     reject_web_unsupported_ai_provider(&request.config)?;
+    hydrate_member_ai_config(&state, &mut request.config).await?;
 
     let cancelled = dbx_core::ai::register_stream(&session_id).await;
     let (tx, rx) = tokio::sync::broadcast::channel::<String>(256);
