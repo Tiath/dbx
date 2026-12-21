@@ -1231,7 +1231,7 @@ function toggleToolbarMenuPin(key: ToolbarMenuItemKey) {
   const pinned = editToolbarItems.value.pinnedMenuItems;
   editToolbarItems.value.pinnedMenuItems = pinned.includes(key) ? pinned.filter((item) => item !== key) : [...pinned, key];
 }
-const ADMIN_ONLY_SETTINGS_CATEGORIES = new Set<SettingsCategory>(["backups", "tunnels", "sync", "ai", "mcp", "updates", "security"]);
+const ADMIN_ONLY_SETTINGS_CATEGORIES = new Set<string>(["backups", "tunnels", "sync", "ai", "mcp", "updates", "security"]);
 const ADMIN_ONLY_TOOLBAR_KEYS = new Set<ToolbarItemKey>(["newConnection", "driverManager", "pluginCenter", "databaseBackups", "mcpSettings", "checkUpdates", "immediateSync"]);
 const canManageServerSettings = computed(() => settingsStore.canManageServerAdmin);
 function resolveAllowedSettingsCategory(tab?: string): SettingsCategory {
