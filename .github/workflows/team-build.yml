@@ -2,12 +2,14 @@ name: Team Multi-Tenant Build & Audit Gateway Verify
 
 on:
   pull_request:
-    branches: [ main ]
+    branches:
+      - "team/main"
+      - main
   push:
     branches:
-      - main
-      - "feat/**"
+      - "team/main"
       - "team/**"
+      - "feat/**"
   workflow_dispatch:
 
 concurrency:
@@ -302,7 +304,7 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker tag dbx-team:ci "${image_repo}:sha-${GITHUB_SHA::12}"
           docker push "${image_repo}:sha-${GITHUB_SHA::12}"
-          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+          if [[ "${GITHUB_REF}" == "refs/heads/team/main" ]]; then
             docker tag dbx-team:ci "${image_repo}:latest"
             docker push "${image_repo}:latest"
           fi
