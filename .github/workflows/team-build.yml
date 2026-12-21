@@ -11,6 +11,12 @@ on:
       - "team/**"
       - "feat/**"
   workflow_dispatch:
+    inputs:
+      full_rebuild:
+        description: "Force full frontend + Rust rebuild without baseline image artifact reuse"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: team-build-${{ github.workflow }}-${{ github.ref }}
@@ -21,8 +27,93 @@ permissions:
   packages: write
 
 jobs:
+  changes:
+    name: Detect Changed Layers & Baseline Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      baseline_image: ${{ steps.detect.outputs.baseline_image }}
+      baseline_ok: ${{ steps.detect.outputs.baseline_ok }}
+      frontend: ${{ steps.detect.outputs.frontend }}
+      rust: ${{ steps.detect.outputs.rust }}
+      rust_core: ${{ steps.detect.outputs.rust_core }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed paths and baseline image availability
+        id: detect
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_FULL: ${{ inputs.full_rebuild == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          owner_lc="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          baseline_image="ghcr.io/${owner_lc}/dbx-team:latest"
+
+          baseline_ok="false"
+          if [[ "$FORCE_FULL" != "true" && "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
+            if docker manifest inspect "$baseline_image" >/dev/null 2>&1; then
+              baseline_ok="true"
+            fi
+          fi
+
+          build_frontend="true"
+          build_rust="true"
+          test_rust_core="true"
+
+          if [[ "$FORCE_FULL" != "true" && "$baseline_ok" == "true" ]]; then
+            diff_files=""
+            if [[ "${{ github.event_name }}" == "push" && "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]]; then
+              git fetch --no-tags --depth=20 origin "${{ github.event.before }}" >/dev/null 2>&1 || true
+              diff_files="$(git diff --name-only "${{ github.event.before }}..HEAD" 2>/dev/null || git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+            else
+              diff_files="$(git diff --name-only HEAD~1..HEAD 2>/dev/null || true)"
+            fi
+
+            if [[ -n "$diff_files" ]]; then
+              echo "Detected changed files:"
+              echo "$diff_files"
+              build_frontend="false"
+              build_rust="false"
+              test_rust_core="false"
+
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                case "$f" in
+                  apps/desktop/*|packages/*|patches/*|plugins/*|scripts/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.oxfmtrc.json)
+                    build_frontend="true"
+                    ;;
+                esac
+                case "$f" in
+                  crates/*|vendor/*|plugins/dialects/*|plugins/connection-types/*|scripts/core-architecture.test.mjs|Cargo.toml|Cargo.lock|rustfmt.toml)
+                    build_rust="true"
+                    ;;
+                esac
+                case "$f" in
+                  crates/dbx-web/*)
+                    ;;
+                  crates/*|vendor/*|plugins/dialects/*|plugins/connection-types/*|Cargo.toml|Cargo.lock)
+                    test_rust_core="true"
+                    ;;
+                esac
+              done <<< "$diff_files"
+            fi
+          fi
+
+          echo "baseline_image=${baseline_image}" >> "$GITHUB_OUTPUT"
+          echo "baseline_ok=${baseline_ok}" >> "$GITHUB_OUTPUT"
+          echo "frontend=${build_frontend}" >> "$GITHUB_OUTPUT"
+          echo "rust=${build_rust}" >> "$GITHUB_OUTPUT"
+          echo "rust_core=${test_rust_core}" >> "$GITHUB_OUTPUT"
+          echo "Layer plan => baseline_ok=${baseline_ok}, frontend=${build_frontend}, rust=${build_rust}, rust_core=${test_rust_core}"
+
   frontend-verify:
     name: Frontend Typecheck, Lint & Build
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -119,11 +210,16 @@ jobs:
 
   rust-verify:
     name: Rust Core/Web Audit Tests & Binary Compile
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: -C debuginfo=line-tables-only
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IDLE_TIMEOUT: "0"
+      RUSTFLAGS: -C debuginfo=0
     steps:
       - uses: actions/checkout@v7
 
@@ -165,16 +261,27 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libdbus-1-dev libfontconfig1-dev libfreetype-dev libsecret-1-dev libssl-dev mold pkg-config
 
-      - name: Rust dependency cache
+      - name: Setup sccache compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - name: Wrap C/C++ native sys-crate compilation with sccache
+        run: |
+          echo "CC=${SCCACHE_PATH} cc" >> "$GITHUB_ENV"
+          echo "CXX=${SCCACHE_PATH} c++" >> "$GITHUB_ENV"
+
+      - name: Rust cargo registry cache
         uses: swatinem/rust-cache@v2
         with:
-          prefix-key: v1-team-rust
+          prefix-key: v2-team-cargo-reg
           workspaces: "./ -> target"
-          shared-key: team-linux-x86_64
-          cache-workspace-crates: true
+          shared-key: team-cargo-reg-linux-x86_64
+          cache-targets: false
           cache-on-failure: true
 
       - name: Run dbx-core team IAM, classifier & Fail-Closed audit unit tests
+        if: needs.changes.outputs.rust_core == 'true'
         run: |
           if ! out="$(mold -run cargo test --locked -p dbx-core --lib team:: 2>&1)"; then
             msg="${out: -3500}"
@@ -200,7 +307,7 @@ jobs:
           fi
           echo "$out"
 
-      - name: Compile dbx-web server binary
+      - name: Compile and strip dbx-web server binary
         run: |
           if ! out="$(mold -run cargo build --locked -p dbx-web 2>&1)"; then
             msg="${out: -3500}"
@@ -212,12 +319,19 @@ jobs:
             exit 1
           fi
           echo "$out"
+          strip --strip-unneeded target/debug/dbx-web
+          ls -lh target/debug/dbx-web
 
       - name: Enforce zero Rust formatting drift
         if: steps.rustfmt.outputs.drift == 'true'
         run: |
           echo "cargo fmt detected formatting drift (see rustfmt-patch-gzb64 annotation)"
           exit 1
+
+      - name: Show sccache hit statistics
+        if: always()
+        continue-on-error: true
+        run: ${SCCACHE_PATH} --show-stats
 
       - name: Upload dbx-web binary artifact
         uses: actions/upload-artifact@v7
@@ -230,8 +344,14 @@ jobs:
   container-verify:
     name: Single-Instance Container Build & Live Audit Smoke Test
     needs:
+      - changes
       - frontend-verify
       - rust-verify
+    if: |
+      always() &&
+      needs.changes.result == 'success' &&
+      (needs.frontend-verify.result == 'success' || needs.frontend-verify.result == 'skipped') &&
+      (needs.rust-verify.result == 'success' || needs.rust-verify.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -241,19 +361,61 @@ jobs:
         run: docker compose -f deploy/docker-compose.team.yml config >/dev/null
 
       - name: Download frontend dist
+        if: needs.frontend-verify.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: team-frontend-dist
           path: artifacts/dist
 
       - name: Download dbx-web binary
+        if: needs.rust-verify.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: team-dbx-web-linux-amd64
           path: artifacts
 
-      - name: Build single-instance dbx-team Docker image
-        run: docker build -f deploy/Dockerfile.team -t dbx-team:ci .
+      - name: Reuse unchanged artifacts from baseline GHCR image
+        if: needs.frontend-verify.result != 'success' || needs.rust-verify.result != 'success'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASELINE_IMAGE: ${{ needs.changes.outputs.baseline_image }}
+          NEED_FRONTEND: ${{ needs.frontend-verify.result != 'success' && 'true' || 'false' }}
+          NEED_RUST: ${{ needs.rust-verify.result != 'success' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin >/dev/null 2>&1 || true
+          docker pull "$BASELINE_IMAGE"
+          cid="$(docker create "$BASELINE_IMAGE")"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          mkdir -p artifacts/dist
+          if [[ "$NEED_FRONTEND" == "true" ]]; then
+            echo "Reusing /app/static from $BASELINE_IMAGE"
+            docker cp "${cid}:/app/static/." artifacts/dist/
+          fi
+          if [[ "$NEED_RUST" == "true" ]]; then
+            echo "Reusing /usr/local/bin/dbx-web from $BASELINE_IMAGE"
+            docker cp "${cid}:/usr/local/bin/dbx-web" artifacts/dbx-web
+          fi
+
+      - name: Ensure stripped binary & inspect artifact sizes
+        run: |
+          strip --strip-unneeded artifacts/dbx-web || true
+          chmod 0755 artifacts/dbx-web
+          ls -lh artifacts/dbx-web
+          du -sh artifacts/dist
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build single-instance dbx-team Docker image with GHA layer cache
+        run: |
+          docker buildx build \
+            --load \
+            --cache-from type=gha,scope=dbx-team-runtime \
+            --cache-to type=gha,mode=max,scope=dbx-team-runtime \
+            -f deploy/Dockerfile.team \
+            -t dbx-team:ci \
+            .
 
       - name: Run live container smoke test (Team IAM + Audit Hash Chain)
         run: |
@@ -269,10 +431,10 @@ jobs:
           trap 'docker logs dbx-team-smoke || true; docker rm -f dbx-team-smoke >/dev/null 2>&1 || true' EXIT
 
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:4224/api/ping >/dev/null 2>&1; then
+            if curl -fsS http://127.0.0.1:4224/api/auth/check >/dev/null 2>&1; then
               break
             fi
-            sleep 1
+            sleep 0.5
           done
 
           check_json="$(curl -fsS http://127.0.0.1:4224/api/auth/check)"

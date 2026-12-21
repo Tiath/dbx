@@ -35,7 +35,7 @@ services:
       - dbx-team-audit:/app/audit
       - dbx-team-backups:/app/backups
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/4224 && printf \"GET /api/ping HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q 200 <&3'"]
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/4224 && printf \"GET /api/auth/check HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q 200 <&3'"]
       interval: 30s
       timeout: 5s
       retries: 3

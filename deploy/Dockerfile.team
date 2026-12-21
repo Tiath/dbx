@@ -14,9 +14,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app/data /app/audit /app/backups /app/static
 
-COPY artifacts/dbx-web /usr/local/bin/dbx-web
+# Place dbx-web before frontend static assets so frontend-only updates reuse the binary layer too.
+COPY --chmod=0755 artifacts/dbx-web /usr/local/bin/dbx-web
 COPY artifacts/dist/ /app/static/
-RUN chmod +x /usr/local/bin/dbx-web
 
 ENV DBX_TEAM_MODE=1
 ENV DBX_STATIC_DIR=/app/static
